@@ -489,11 +489,16 @@ func (tunnel *Tunnel) Close(isDiscarded bool) {
 			afterFunc.Stop()
 		}
 
-		tunnel.closeUDPGWClient()
-
 		tunnel.sshClient.Close()
 		// tunnel.conn.Close() may get called multiple times, which is allowed.
 		tunnel.conn.Close()
+
+		// After the SSH client and the conn: closing the udpgw client waits for
+		// its read loop, which reads an SSH channel. Closing the channel only
+		// sends a message; the read ends once the server answers it, or the SSH
+		// connection is closed. With a server that no longer answers, closing
+		// udpgw first blocked until the network gave up.
+		tunnel.closeUDPGWClient()
 
 		err := tunnel.sshClient.Wait()
 		if err != nil {
