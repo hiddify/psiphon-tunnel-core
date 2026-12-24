@@ -436,7 +436,9 @@ func (conn *ObfuscatedPacketConn) readPacketWithType(
 				if atomic.CompareAndSwapInt32(&conn.decoyPacketCount, count, count-1) {
 
 					packetSize := conn.paddingPRNG.Range(
-						1, MAX_PRE_DISCOVERY_PACKET_SIZE)
+						1,
+						MAX_PRE_DISCOVERY_PACKET_SIZE-
+							OBFUSCATED_MAX_PACKET_SIZE_ADJUSTMENT)
 
 					// decoyBuffer is all zeros, so the QUIC Fixed Bit is zero.
 					// Ignore any errors when writing decoy packets.
@@ -887,10 +889,13 @@ func getMaxPaddingSize(isIETF bool, packetSize int) int {
 		// (quic-go may increase the maximum packet size via MTU discovery).
 		// Do not pad beyond that initial maximum size. As a result, padding
 		// is only added for smaller packets.
-		// OBFUSCATED_PACKET_SIZE_ADJUSTMENT is already factored in via
-		// Client/ServerInitalPacketPaddingAdjustment.
+		//
+		// The obfuscated packet also has a nonce and the padding length:
+		// Client/ServerMaxPacketSizeAdjustment makes room for them in the
+		// largest packets only, so deduct them here too, or the obfuscated
+		// packet may exceed the initial maximum size.
 
-		maxPadding = maxPacketSize - packetSize
+		maxPadding = maxPacketSize - OBFUSCATED_MAX_PACKET_SIZE_ADJUSTMENT - packetSize
 		if maxPadding < 0 {
 			maxPadding = 0
 		}
