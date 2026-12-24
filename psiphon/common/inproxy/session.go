@@ -2188,10 +2188,9 @@ func unwrapSessionPacket(
 }
 
 // Create an error that includes the current handshake state.
+//
+// The caller must hold s.mutex, which is not reentrant.
 func (s *session) unexpectedStateError() error {
-
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
 
 	return errors.Tracef("unexpected state: %v", s.state)
 }
