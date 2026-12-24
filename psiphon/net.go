@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,10 +232,10 @@ type HasIPv6RouteGetter interface {
 // network.
 //
 // The identifier is a string that indicates the network type and
-// identity; for example "WIFI-<BSSID>" or "MOBILE-<MCC/MNC>". As this network
-// ID is personally identifying, it is only used locally in the client to
-// determine network context and is not sent to the Psiphon server. The
-// identifer will be logged in diagnostics messages; in this case only the
+// identity; for example "WIFI-<interface address>" or "MOBILE-<MCC/MNC>". As
+// this network ID is personally identifying, it is only used locally in the
+// client to determine network context and is not sent to the Psiphon server.
+// The identifer will be logged in diagnostics messages; in this case only the
 // substring before the first "-" is logged, so all PII must appear after the
 // first "-".
 //
@@ -244,6 +245,16 @@ type HasIPv6RouteGetter interface {
 // the provider shall return "UNKNOWN" when an accurate network
 // identifier cannot be obtained. Best-effort is acceptable: e.g., return just
 // "WIFI" when only the type of the network but no details can be determined.
+//
+// Network IDs are best-effort local keys, not exact network identities. A key
+// that is stable but shared by more than one network is preferable to one
+// that changes repeatedly on a single network, as each new key starts with no
+// stored network-specific state. Callers must tolerate both outcomes:
+//   - The key for a single interface can change as addresses arrive or are
+//     renumbered; for example, an IPv6 prefix-based ID followed by the
+//     existing IPv4-based ID after DHCP completes, or a different ID when a
+//     preferred unique local IPv6 prefix appears later.
+//   - Distinct networks can produce the same key.
 //
 // The network type is sent to Psiphon servers and logged as
 // server_tunnel.network_type. To ensure consistency in stats, all providers
@@ -768,11 +779,17 @@ func MakeDownloadHTTPClient(
 	return httpClient, tunneled, getParams, nil
 }
 
+// maxResumeDownloadSize limits the size of a download. See also
+// maxAuthenticatedDataPackageDecompressedSize in
+// psiphon/common/authPackage.go.
+const maxResumeDownloadSize = 1 << 30
+
 // ResumeDownload is a reusable helper that downloads requestUrl via the
 // httpClient, storing the result in downloadFilename when the download is
 // complete. Intermediate, partial downloads state is stored in
 // downloadFilename.part and downloadFilename.part.etag.
 // Any existing downloadFilename file will be overwritten.
+// Downloads larger than 1 GiB, including partial data, are rejected.
 //
 // In the case where the remote object has changed while a partial download
 // is to be resumed, the partial state is reset and resumeDownload fails.
@@ -817,6 +834,11 @@ func ResumeDownload(
 	fileInfo, err := file.Stat()
 	if err != nil {
 		return 0, "", errors.Trace(err)
+	}
+
+	if fileInfo.Size() > maxResumeDownloadSize {
+		resetPartialDownload()
+		return 0, "", errors.TraceNew("download exceeds maximum size")
 	}
 
 	// A partial download should have an ETag which is to be sent with the
@@ -924,17 +946,88 @@ func ResumeDownload(
 		return 0, responseETag, nil
 	}
 
+	partialSize := fileInfo.Size()
+	if response.StatusCode == http.StatusOK && partialSize > 0 {
+		// The server ignored Range and sent the whole resource, so restart
+		// the download. Truncate by name: on Windows, an append-only handle
+		// can't be truncated.
+		err = os.Truncate(partialFilename, 0)
+		if err != nil {
+			resetPartialDownload()
+			return 0, "", errors.Trace(err)
+		}
+		partialSize = 0
+	}
+
+	if response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+
+		// The Range request started at the end of the resource, so the
+		// partial download is already complete; this happens when a previous
+		// attempt was interrupted after the body was received and before the
+		// rename. The response body is an error message, not resource data,
+		// and must not be appended to the download.
+		//
+		// When the response reports the complete resource size and it doesn't
+		// match the partial download, the partial download is not a complete
+		// copy of the resource; discard it.
+		//
+		// A 416 response typically doesn't include an ETag, so the partial
+		// download ETag, which was sent as If-Match, is returned.
+
+		contentRange := response.Header.Get("Content-Range")
+		if strings.HasPrefix(contentRange, "bytes */") {
+			size, err := strconv.ParseInt(
+				strings.TrimPrefix(contentRange, "bytes */"), 10, 64)
+			if err == nil && size != fileInfo.Size() {
+				resetPartialDownload()
+				return 0, "", errors.TraceNew("partial download size mismatch")
+			}
+		}
+
+		if responseETag == "" && partialETag != nil {
+			responseETag = string(partialETag)
+		}
+
+		err = file.Close()
+		if err != nil {
+			return 0, "", errors.Trace(err)
+		}
+
+		// Remove if exists, to enable rename
+		os.Remove(downloadFilename)
+
+		err = os.Rename(partialFilename, downloadFilename)
+		if err != nil {
+			return 0, "", errors.Trace(err)
+		}
+
+		os.Remove(partialETagFilename)
+
+		return 0, responseETag, nil
+	}
+
+	remainingBytes := maxResumeDownloadSize - partialSize
+	if response.ContentLength > remainingBytes {
+		resetPartialDownload()
+		return 0, "", errors.TraceNew("download exceeds maximum size")
+	}
+
 	// Not making failure to write ETag file fatal, in case the entire download
 	// succeeds in this one request.
 	_ = ioutil.WriteFile(partialETagFilename, []byte(responseETag), 0600)
 
 	// A partial download occurs when this copy is interrupted. The io.Copy
 	// will fail, leaving a partial download in place (.part and .part.etag).
-	n, err := io.Copy(NewSyncFileWriter(file), response.Body)
+	n, err := io.Copy(
+		NewSyncFileWriter(file), io.LimitReader(response.Body, remainingBytes+1))
 
 	// From this point, n bytes are indicated as downloaded, even if there is
 	// an error; the caller may use this to report partial download progress.
 
+	if n > remainingBytes {
+		resetPartialDownload()
+		return n, "", errors.TraceNew("download exceeds maximum size")
+	}
 	if err != nil {
 		return n, "", errors.Trace(err)
 	}
