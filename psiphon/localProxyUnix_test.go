@@ -47,6 +47,10 @@ func (t *directTunneler) DirectDial(remoteAddr string) (net.Conn, error) {
 	return net.Dial("tcp", remoteAddr)
 }
 
+func (t *directTunneler) DialUDP(remoteAddr string) (net.Conn, error) {
+	return net.Dial("udp", remoteAddr)
+}
+
 func (t *directTunneler) SignalComponentFailure() {}
 
 // startEchoOrigin starts a TCP server that echoes a fixed greeting and then
