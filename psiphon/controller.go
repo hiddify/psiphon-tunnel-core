@@ -4263,9 +4263,8 @@ loop:
 			// dramatically reducing time-to-connect when few protocols work.
 			if controller.config.AggressiveEstablishment && !wasServerAffinityCandidate {
 
-				excludeIntensive := false
-				supportedProtocols := controller.protocolSelectionConstraints.supportedProtocols(
-					0, excludeIntensive, serverEntry)
+				supportedProtocols := controller.protocolSelectionConstraints.
+					aggressiveProtocols(serverEntry)
 
 				for _, tunnelProtocol := range supportedProtocols {
 					isFrontedMeekCDNScanProtocol :=
@@ -4858,7 +4857,12 @@ loop:
 			// In aggressive establishment mode, the candidate already has a
 			// pre-selected protocol; use it directly.
 			if candidateServerEntry.preSelectedProtocol != "" {
-				return candidateServerEntry.preSelectedProtocol, true
+				rateLimitDelay, ok := controller.protocolSelectionConstraints.
+					takePreSelectedProtocol(candidateServerEntry.preSelectedProtocol)
+				if ok {
+					dialRateLimitDelay = rateLimitDelay
+					return candidateServerEntry.preSelectedProtocol, true
+				}
 			}
 
 			preferInproxy :=
