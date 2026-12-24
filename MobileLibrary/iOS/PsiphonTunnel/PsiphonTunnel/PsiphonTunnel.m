@@ -344,47 +344,61 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
 
         [self startInternetReachabilityMonitoring];
 
-        @try {
-            NSError *e = nil;
+        return [self startPsiphonLibraryWithConfig:configStr
+                             embeddedServerEntries:embeddedServerEntries
+                         embeddedServerEntriesPath:embeddedServerEntriesPath
+                                  usingNoticeFiles:usingNoticeFiles];
+    }
+}
 
-            GoPsiStart(
-                configStr,
-                embeddedServerEntries,
-                embeddedServerEntriesPath,
-                self,
-                FALSE, // useDeviceBinder
-                UseIPv6Synthesizer,
-                UseHasIPv6RouteGetter,
-                &e);
-            
-            if (e != nil) {
-                [self logMessage:[NSString stringWithFormat: @"Psiphon library start failed: %@", e.localizedDescription]];
-                [self changeConnectionStateTo:PsiphonConnectionStateDisconnected evenIfSameState:NO];
-                return FALSE;
-            }
+/*!
+ Starts tunnel-core with GoPsiStart. Must be called with @synchronized (PsiphonTunnel.self) held, after the setup
+ done by start.
+ */
+- (BOOL)startPsiphonLibraryWithConfig:(NSString *)configStr
+                embeddedServerEntries:(NSString *)embeddedServerEntries
+            embeddedServerEntriesPath:(NSString *)embeddedServerEntriesPath
+                     usingNoticeFiles:(BOOL)usingNoticeFiles {
+    @try {
+        NSError *e = nil;
 
-            // self->usingNoticeFiles determines whether to invoke the
-            // onDiagnosticMessage callback for tunnel-core notices and
-            // whether to send logMessage messages to the notice files. Only
-            // enable once GoPsiStart had succeeded, at which point the notice
-            // files are initialized.
-            //
-            // Note that any tunnel-core notices received during GoPsiStart
-            // will invoke the onDiagnosticMessage callback.
-            if (usingNoticeFiles) {
-                atomic_store(&self->usingNoticeFiles, TRUE);
-            }
-        }
-        @catch(NSException *exception) {
-            [self logMessage:[NSString stringWithFormat: @"Failed to start Psiphon library: %@", exception.reason]];
+        GoPsiStart(
+            configStr,
+            embeddedServerEntries,
+            embeddedServerEntriesPath,
+            self,
+            FALSE, // useDeviceBinder
+            UseIPv6Synthesizer,
+            UseHasIPv6RouteGetter,
+            &e);
+
+        if (e != nil) {
+            [self logMessage:[NSString stringWithFormat: @"Psiphon library start failed: %@", e.localizedDescription]];
             [self changeConnectionStateTo:PsiphonConnectionStateDisconnected evenIfSameState:NO];
             return FALSE;
         }
 
-        [self logMessage:@"Psiphon library started"];
-        
-        return TRUE;
+        // self->usingNoticeFiles determines whether to invoke the
+        // onDiagnosticMessage callback for tunnel-core notices and
+        // whether to send logMessage messages to the notice files. Only
+        // enable once GoPsiStart had succeeded, at which point the notice
+        // files are initialized.
+        //
+        // Note that any tunnel-core notices received during GoPsiStart
+        // will invoke the onDiagnosticMessage callback.
+        if (usingNoticeFiles) {
+            atomic_store(&self->usingNoticeFiles, TRUE);
+        }
     }
+    @catch(NSException *exception) {
+        [self logMessage:[NSString stringWithFormat: @"Failed to start Psiphon library: %@", exception.reason]];
+        [self changeConnectionStateTo:PsiphonConnectionStateDisconnected evenIfSameState:NO];
+        return FALSE;
+    }
+
+    [self logMessage:@"Psiphon library started"];
+
+    return TRUE;
 }
 
 /*!
@@ -741,68 +755,9 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
     }
 
     //
-    // DataStoreDirectory
-    //
-
-    NSURL *libraryURL = [PsiphonTunnel libraryURLWithError:&err];
-    if (err != nil) {
-        NSString *s = [NSString stringWithFormat:@"Unable to get Library URL: %@", [Redactor errorDescription:err]];
-        *outError = [NSError errorWithDomain:PsiphonTunnelErrorDomain
-                                        code:PsiphonTunnelErrorCodeConfigError
-                                    userInfo:@{NSLocalizedDescriptionKey:s}];
-        return nil;
-    }
-
-    // Some clients will have a data directory that they'd prefer the Psiphon
-    // library use, but if not we'll default to the user Library directory.
-    //
-    // Deprecated:
-    // Tunnel core now stores its files under a single data root directory, which can be configured.
-    // Setting the datastore directory allows tunnel core to migrate datastore files from the old
-    // directory structure to the new one; this can be done with either the deprecated config field
-    // "DataStoreDirectory" or the more explict new field "MigrateDataStoreDirectory".
-    NSURL *defaultDataStoreDirectoryURL = [libraryURL URLByAppendingPathComponent:@"datastore"
-                                                                      isDirectory:YES];
-    
-    if (defaultDataStoreDirectoryURL == nil) {
-        *outError = [NSError errorWithDomain:PsiphonTunnelErrorDomain
-                                        code:PsiphonTunnelErrorCodeConfigError
-                                    userInfo:@{NSLocalizedDescriptionKey:@"Unable to create defaultDataStoreDirectoryURL"}];
-        return nil;
-    }
-    
-    if (config[@"DataStoreDirectory"] == nil) {
-        config[@"MigrateDataStoreDirectory"] = defaultDataStoreDirectoryURL.path;
-    }
-    else {
-        logMessage(@"DataStoreDirectory overridden from default");
-    }
-
-    //
     // Remote Server List
     //
 
-    // Deprecated:
-    // Tunnel core now stores its files under a single data root directory, which can be configured.
-    // Setting the remote server list download filename allows tunnel core to migrate remote server
-    // list download files to the new directory structure under the data root directory; this can be
-    // done with either the deprecated config field "RemoteServerListDownloadFilename" or the more
-    // explict new field "MigrateRemoteServerListDownloadFilename".
-    NSString *defaultRemoteServerListFilename = [[libraryURL URLByAppendingPathComponent:@"remote_server_list" isDirectory:NO] path];
-    if (defaultRemoteServerListFilename == nil) {
-        *outError = [NSError errorWithDomain:PsiphonTunnelErrorDomain
-                                        code:PsiphonTunnelErrorCodeConfigError
-                                    userInfo:@{NSLocalizedDescriptionKey:@"Unable to create defaultRemoteServerListFilename"}];
-        return nil;
-    }
-    
-    if (config[@"RemoteServerListDownloadFilename"] == nil) {
-        config[@"MigrateRemoteServerListDownloadFilename"] = defaultRemoteServerListFilename;
-    }
-    else {
-        logMessage(@"RemoteServerListDownloadFilename overridden from default");
-    }
-    
     // If RemoteServerListUrl/RemoteServerListURLs and RemoteServerListSignaturePublicKey
     // are absent, we'll just leave them out, but we'll log about it.
     if ((config[@"RemoteServerListUrl"] == nil &&
@@ -816,26 +771,6 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
     // Obfuscated Server List
     //
 
-    // Deprecated:
-    // Tunnel core now stores its files under a single data root directory, which can be configured.
-    // Setting the obfuscated server list download directory allows tunnel core to migrate
-    // obfuscated server list files from the old directory structure to the new one; this can be
-    // done with either the deprecated config field "ObfuscatedServerListDownloadDirectory" or the
-    // more explict new field "MigrateObfuscatedServerListDownloadDirectory".
-    NSURL *defaultOSLDirectoryURL = [libraryURL URLByAppendingPathComponent:@"osl" isDirectory:YES];
-    if (defaultOSLDirectoryURL == nil) {
-        *outError = [NSError errorWithDomain:PsiphonTunnelErrorDomain
-                                        code:PsiphonTunnelErrorCodeConfigError
-                                    userInfo:@{NSLocalizedDescriptionKey:@"Unable to create defaultOSLDirectory"}];
-        return nil;
-    }
-    if (config[@"ObfuscatedServerListDownloadDirectory"] == nil) {
-        config[@"MigrateObfuscatedServerListDownloadDirectory"] = defaultOSLDirectoryURL.path;
-    }
-    else {
-        logMessage(@"ObfuscatedServerListDownloadDirectory overridden from default");
-    }
-    
     // If ObfuscatedServerListRootURL/ObfuscatedServerListRootURLs is absent,
     // we'll leave it out, but log the absence.
     if (config[@"ObfuscatedServerListRootURL"] == nil &&
@@ -1437,7 +1372,12 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
                                                 tunnelWholeDevice:self->tunnelWholeDevice
                                                           warning:&warn];
     if (warn != nil) {
-        [self logMessage:[NSString stringWithFormat:@"error getting network ID: %@", warn.localizedDescription]];
+        // Go holds the provider mutex during this lookup. Logging back into Go synchronously can invert the
+        // provider/notice lock order, so let the lookup return without waiting for warning delivery.
+        NSString *message = [NSString stringWithFormat:@"error getting network ID: %@", warn.localizedDescription];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self logMessage:message];
+        });
     }
     return networkID;
 }
@@ -1672,7 +1612,7 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
         return YES;
     }
     strlcpy(addr.sun_path, cPath, sizeof(addr.sun_path));
-    addr.sun_len = SUN_LEN(&addr);
+    addr.sun_len = (unsigned char)SUN_LEN(&addr);
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -1782,12 +1722,16 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
         CTTelephonyNetworkInfo *networkInfo = nil;
         CTCarrier *carrier = nil;
         NSString *carrierCountryCode = nil;
+        // subscriberCellularProvider is deprecated since iOS 12.0, but is still used before iOS 16.0.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         if ((networkInfo = [[CTTelephonyNetworkInfo alloc] init]) != nil &&
             (carrier = [networkInfo subscriberCellularProvider]) != nil &&
             (carrierCountryCode = [carrier isoCountryCode]) != nil &&
             carrierCountryCode.length > 0) {
             return [carrierCountryCode uppercaseString];
         }
+#pragma clang diagnostic pop
     }
 #endif
 
@@ -1831,7 +1775,7 @@ typedef NS_ERROR_ENUM(PsiphonTunnelErrorDomain, PsiphonTunnelErrorCode) {
 
     *outError = nil;
 
-    const int sessionIDLen = 16;
+    enum { sessionIDLen = 16 };
     uint8_t sessionID[sessionIDLen];
     int result = SecRandomCopyBytes(kSecRandomDefault, sessionIDLen, sessionID);
     if (result != errSecSuccess) {

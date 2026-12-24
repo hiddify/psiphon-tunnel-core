@@ -47,6 +47,8 @@ func runServerReplayTests(t *testing.T, runPacketManipulation bool) {
 	testCases := protocol.TunnelProtocols{
 		protocol.TUNNEL_PROTOCOL_SSH,
 		protocol.TUNNEL_PROTOCOL_UNFRONTED_MEEK,
+		protocol.TUNNEL_PROTOCOL_TLS_OBFUSCATED_SSH,
+		protocol.TUNNEL_PROTOCOL_SHADOWSOCKS_OSSH,
 	}
 
 	for _, tunnelProtocol := range testCases {
@@ -91,7 +93,7 @@ func runServerReplayTest(
           "ServerReplayUnknownGeoIP" : true,
           "ServerReplayTTL" : "5s",
           "ServerReplayTargetWaitDuration" : "200ms",
-          "ServerReplayTargetTunnelDuration" : "50ms",
+          "ServerReplayTargetTunnelDuration" : "5ms",
           "ServerReplayTargetUpstreamBytes" : 0,
           "ServerReplayTargetDownstreamBytes" : 0,
           "ServerReplayFailedCountThreshold" : 1,

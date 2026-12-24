@@ -28,8 +28,9 @@ import (
 	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
-	lrucache "github.com/cognusion/go-cache-lru"
+	"golang.org/x/time/rate"
 )
 
 // TTLs should be aligned with STUN hole punch lifetimes.
@@ -39,9 +40,13 @@ const (
 	matcherOfferQueueMaxSize        = 5000000
 	matcherPendingAnswersTTL        = 30 * time.Second
 	matcherPendingAnswersMaxSize    = 5000000
-	matcherMaxPreferredNATProbe     = 10
+	matcherMaxBetterMatchProbe      = 10
 	matcherMaxProbe                 = 100
 	matcherYieldCount               = 32
+
+	// matcherLoadLimitQueueFloor is the queue length below which
+	// applyLoadLimit always allows a request type. See applyLoadLimit.
+	matcherLoadLimitQueueFloor = 10000
 
 	matcherMaxRateLimitQuantity = 10000
 	matcherMaxRateLimitInterval = 1 * time.Minute
@@ -90,7 +95,7 @@ type Matcher struct {
 	announcementQueueMutex          sync.Mutex
 	announcementQueue               *announcementMultiQueue
 	announcementQueueEntryCountByIP map[string]int
-	announcementQueueRateLimiters   *lrucache.Cache
+	announcementQueueRateLimiters   *lrucache.LRUCache[string, *rate.Limiter]
 	announcementLimitEntryCount     int
 	announcementRateLimitQuantity   int
 	announcementRateLimitInterval   time.Duration
@@ -104,17 +109,25 @@ type Matcher struct {
 	offerQueueMutex          sync.Mutex
 	offerQueue               *list.List
 	offerQueueEntryCountByIP map[string]int
-	offerQueueRateLimiters   *lrucache.Cache
+	offerQueueRateLimiters   *lrucache.LRUCache[string, *rate.Limiter]
 	offerLimitEntryCount     int
 	offerRateLimitQuantity   int
 	offerRateLimitInterval   time.Duration
 	offerMinimumDeadline     time.Duration
 
-	offerQueueLen atomic.Int64
+	// commonOfferCount and personalOfferCount are the numbers of common
+	// and personal compartment offers in offerQueue. These are changed only
+	// with offerQueueMutex locked, and may be read without the lock as a
+	// snapshot, as in applyLoadLimit.
+	commonOfferCount   atomic.Int64
+	personalOfferCount atomic.Int64
 
 	matchSignal chan struct{}
 
-	pendingAnswers *lrucache.Cache
+	pendingAnswers *lrucache.LRUCache[string, *pendingAnswer]
+
+	metricsMutex sync.Mutex
+	metrics      MatcherMetrics
 }
 
 // MatcherConfig specifies the configuration for a matcher.
@@ -234,6 +247,44 @@ type MatchAnswer struct {
 	ICEASN               string
 }
 
+// MatcherMetrics aggregates work metrics across complete matching passes.
+// OffersVisited includes retries after stale announcements. Both
+// OffersVisited and OffersWithoutEligibleQueue include offers that are
+// skipped as there are no announcements of their compartment type.
+type MatcherMetrics struct {
+	PassCount                  int64
+	NoMatchPassCount           int64
+	PassDuration               time.Duration
+	MaxPassDuration            time.Duration
+	OffersVisited              int64
+	OffersWithoutEligibleQueue int64
+	AnnouncementsExamined      int64
+}
+
+// Add accumulates pass metrics, keeping the longest pass duration.
+func (metrics *MatcherMetrics) Add(other MatcherMetrics) {
+	metrics.PassCount += other.PassCount
+	metrics.NoMatchPassCount += other.NoMatchPassCount
+	metrics.PassDuration += other.PassDuration
+	metrics.MaxPassDuration = max(metrics.MaxPassDuration, other.MaxPassDuration)
+	metrics.OffersVisited += other.OffersVisited
+	metrics.OffersWithoutEligibleQueue += other.OffersWithoutEligibleQueue
+	metrics.AnnouncementsExamined += other.AnnouncementsExamined
+}
+
+// GetLogFields reports durations in microseconds.
+func (metrics MatcherMetrics) GetLogFields() common.LogFields {
+	return common.LogFields{
+		"inproxy_matcher_pass_count":                    metrics.PassCount,
+		"inproxy_matcher_no_match_pass_count":           metrics.NoMatchPassCount,
+		"inproxy_matcher_pass_duration_sum_us":          int64(metrics.PassDuration / time.Microsecond),
+		"inproxy_matcher_pass_duration_max_us":          int64(metrics.MaxPassDuration / time.Microsecond),
+		"inproxy_matcher_offers_visited":                metrics.OffersVisited,
+		"inproxy_matcher_offers_without_eligible_queue": metrics.OffersWithoutEligibleQueue,
+		"inproxy_matcher_announcements_examined":        metrics.AnnouncementsExamined,
+	}
+}
+
 // MatchMetrics records statistics about the match queue state at the time a
 // match is made.
 type MatchMetrics struct {
@@ -244,6 +295,7 @@ type MatchMetrics struct {
 	AnnouncementQueueSize  int
 	PendingAnswersSize     int
 	MatchDuration          time.Duration
+	MatchHasQuality        bool
 }
 
 // GetMetrics converts MatchMetrics to loggable fields.
@@ -264,6 +316,7 @@ func (metrics *MatchMetrics) GetMetrics() common.LogFields {
 		"announcement_queue_size":  metrics.AnnouncementQueueSize,
 		"pending_answers_size":     metrics.PendingAnswersSize,
 		"match_duration":           int64(metrics.MatchDuration / time.Microsecond),
+		"match_has_quality":        metrics.MatchHasQuality,
 	}
 }
 
@@ -295,9 +348,22 @@ type offerEntry struct {
 	answerChan   chan *answerInfo
 	matchMetrics atomic.Value
 
+	answerMutex      sync.Mutex
+	answerDone       bool
+	pendingAnswerKey string
+
 	// queueReference is initialized by addOfferEntry, and used to efficiently
 	// dequeue the entry.
 	queueReference *list.Element
+	dequeued       atomic.Bool
+}
+
+// isPersonal indicates whether the offer specifies personal compartment IDs,
+// which selects Matcher.personalOfferCount or Matcher.commonOfferCount for
+// counting the entry. The result must not change while the entry is
+// enqueued; see Matcher.Offer.
+func (offerEntry *offerEntry) isPersonal() bool {
+	return len(offerEntry.offer.Properties.PersonalCompartmentIDs) > 0
 }
 
 func (offerEntry *offerEntry) getMatchMetrics() *MatchMetrics {
@@ -320,7 +386,7 @@ type answerInfo struct {
 // proxy.
 type pendingAnswer struct {
 	announcement *MatchAnnouncement
-	answerChan   chan *answerInfo
+	offerEntry   *offerEntry
 }
 
 // NewMatcher creates a new Matcher.
@@ -333,17 +399,17 @@ func NewMatcher(config *MatcherConfig) *Matcher {
 
 		announcementQueue:               newAnnouncementMultiQueue(),
 		announcementQueueEntryCountByIP: make(map[string]int),
-		announcementQueueRateLimiters: lrucache.NewWithLRU(
-			0,
-			time.Duration(brokerRateLimiterReapHistoryFrequencySeconds)*time.Second,
-			brokerRateLimiterMaxCacheEntries),
+		announcementQueueRateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+			DefaultTTL: 0,
+			MaxEntries: brokerRateLimiterMaxCacheEntries,
+		}),
 
 		offerQueue:               list.New(),
 		offerQueueEntryCountByIP: make(map[string]int),
-		offerQueueRateLimiters: lrucache.NewWithLRU(
-			0,
-			time.Duration(brokerRateLimiterReapHistoryFrequencySeconds)*time.Second,
-			brokerRateLimiterMaxCacheEntries),
+		offerQueueRateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+			DefaultTTL: 0,
+			MaxEntries: brokerRateLimiterMaxCacheEntries,
+		}),
 
 		matchSignal: make(chan struct{}, 1),
 
@@ -351,10 +417,10 @@ func NewMatcher(config *MatcherConfig) *Matcher {
 		// that is expected to be ignored when each entry's TTL is set to the
 		// Offer ctx timeout.
 
-		pendingAnswers: lrucache.NewWithLRU(
-			matcherPendingAnswersTTL,
-			1*time.Minute,
-			matcherPendingAnswersMaxSize),
+		pendingAnswers: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *pendingAnswer]{
+			DefaultTTL: matcherPendingAnswersTTL,
+			MaxEntries: matcherPendingAnswersMaxSize,
+		}),
 	}
 
 	m.SetLimits(
@@ -543,7 +609,7 @@ var errOfferDropped = std_errors.New("offer dropped")
 
 // Offer enqueues the client offer and blocks until it is matched with a
 // returned announcement or ctx is done. The caller must not mutate the offer
-// or its properties after calling Announce.
+// or its properties after calling Offer.
 //
 // The answer is returned to the client by the broker, and the WebRTC
 // connection is dialed. The original announcement is also returned, so its
@@ -592,15 +658,16 @@ func (m *Matcher) Offer(
 
 	select {
 	case <-ctx.Done():
-		m.removeOfferEntry(true, offerEntry)
-
-		// TODO: also remove any pendingAnswers entry? The entry TTL is set to
-		// the Offer ctx, the client request, timeout, so it will eventually
-		// get removed. But a client may abort its request earlier than the
-		// timeout.
-
-		return nil, nil,
-			offerEntry.getMatchMetrics(), errors.Trace(ctx.Err())
+		// Handle abandoned pending answers before waiting for the offer-queue lock.
+		m.completeOffer(offerEntry, nil)
+		select {
+		case proxyAnswerInfo = <-offerEntry.answerChan:
+			// Preserve useful answers committed just before cancellation.
+		default:
+			m.removeOfferEntry(true, offerEntry)
+			return nil, nil,
+				offerEntry.getMatchMetrics(), errors.Trace(ctx.Err())
+		}
 
 	case proxyAnswerInfo = <-offerEntry.answerChan:
 	}
@@ -632,6 +699,32 @@ func (m *Matcher) Offer(
 		nil
 }
 
+func (m *Matcher) completeOffer(offerEntry *offerEntry, info *answerInfo) bool {
+	// Synchronize answer and error delivery with cancellation so at most one
+	// result is sent to the waiting offer.
+	offerEntry.answerMutex.Lock()
+	defer offerEntry.answerMutex.Unlock()
+
+	if offerEntry.answerDone {
+		return false
+	}
+	offerEntry.answerDone = true
+
+	if offerEntry.pendingAnswerKey != "" {
+		m.pendingAnswers.Delete(offerEntry.pendingAnswerKey)
+		offerEntry.pendingAnswerKey = ""
+	}
+
+	// Reject answers after offer cancellation or expiry. The broker responds with
+	// NoAwaitingClient, telling the proxy to abandon the connection attempt.
+	if matcherContextError(offerEntry.ctx) != nil {
+		return false
+	}
+
+	offerEntry.answerChan <- info
+	return true
+}
+
 var errNoPendingAnswer = std_errors.New("no pending answer")
 
 // AnnouncementHasPersonalCompartmentIDs looks for a pending answer for an
@@ -651,10 +744,20 @@ func (m *Matcher) AnnouncementHasPersonalCompartmentIDs(
 		return false, errors.Trace(errNoPendingAnswer)
 	}
 
-	pendingAnswer := pendingAnswerValue.(*pendingAnswer)
+	pendingAnswer := pendingAnswerValue
+	offerEntry := pendingAnswer.offerEntry
+	offerEntry.answerMutex.Lock()
+
+	// Reject answers for abandoned offers.
+	if offerEntry.answerDone || matcherContextError(offerEntry.ctx) != nil {
+		offerEntry.answerMutex.Unlock()
+		m.completeOffer(offerEntry, nil)
+		return false, errors.Trace(errNoPendingAnswer)
+	}
 
 	hasPersonalCompartmentIDs := len(
 		pendingAnswer.announcement.Properties.PersonalCompartmentIDs) > 0
+	offerEntry.answerMutex.Unlock()
 
 	return hasPersonalCompartmentIDs, nil
 }
@@ -677,13 +780,12 @@ func (m *Matcher) Answer(
 		return errors.Trace(errNoPendingAnswer)
 	}
 
-	m.pendingAnswers.Delete(key)
-
-	pendingAnswer := pendingAnswerValue.(*pendingAnswer)
-
-	pendingAnswer.answerChan <- &answerInfo{
+	pendingAnswer := pendingAnswerValue
+	if !m.completeOffer(pendingAnswer.offerEntry, &answerInfo{
 		announcement: pendingAnswer.announcement,
 		answer:       proxyAnswer,
+	}) {
+		return errors.Trace(errNoPendingAnswer)
 	}
 
 	return nil
@@ -704,10 +806,7 @@ func (m *Matcher) AnswerError(proxyID ID, connectionID ID) {
 		return
 	}
 
-	m.pendingAnswers.Delete(key)
-
-	// Closing the channel delivers nil, a failed indicator, to any receiver.
-	close(pendingAnswerValue.(*pendingAnswer).answerChan)
+	m.completeOffer(pendingAnswerValue.offerEntry, nil)
 }
 
 // matchWorker is the matching worker goroutine. It idles until signaled that
@@ -723,11 +822,41 @@ func (m *Matcher) matchWorker(ctx context.Context) {
 	}
 }
 
+// GetMetrics returns a snapshot of metrics from completed matching
+// passes and resets the accumulated metrics.
+func (m *Matcher) GetMetrics() MatcherMetrics {
+	m.metricsMutex.Lock()
+	defer m.metricsMutex.Unlock()
+
+	metrics := m.metrics
+	m.metrics = MatcherMetrics{}
+	return metrics
+}
+
 // matchAllOffers iterates over the queues, making all possible matches.
 func (m *Matcher) matchAllOffers() {
 
+	// TODO: Reduce matcher CPU and queue-lock hold time spent rescanning offers
+	// whose compartments have no announcement supply. Offers are skipped
+	// only when there are no announcements at all of their compartment
+	// type, common or personal, and skipped offers are still stepped over
+	// in each pass. Index offers by eligible compartments and only process
+	// offers with available supply. Separate common and personal offer
+	// queues would avoid stepping over skipped offers, but offers of one
+	// type would then be matched ahead of the other, regardless of age,
+	// unless the two queues are matched concurrently under separate locks.
+
 	// Include lock acquisition time in MatchDuration metric.
 	startTime := time.Now()
+	passMetrics := MatcherMetrics{PassCount: 1, NoMatchPassCount: 1}
+
+	defer func() {
+		passMetrics.PassDuration = time.Since(startTime)
+		passMetrics.MaxPassDuration = passMetrics.PassDuration
+		m.metricsMutex.Lock()
+		m.metrics.Add(passMetrics)
+		m.metricsMutex.Unlock()
+	}()
 
 	m.offerQueueMutex.Lock()
 	defer m.offerQueueMutex.Unlock()
@@ -738,20 +867,42 @@ func (m *Matcher) matchAllOffers() {
 	// Take each offer in turn, and select an announcement match. There is an
 	// implicit preference for older client offers, sooner to timeout, at the
 	// front of the queue.
+	//
+	// An offer matches only announcements of its own compartment type,
+	// common or personal. The counts of offers of each type that remain to
+	// be visited in this pass are used to stop once none of the remaining
+	// offers has any announcement of its type, and an offer with no
+	// announcement of its type is skipped. Offers that are skipped or not
+	// visited, including those past their deadline, are removed when their
+	// Offer call exits.
+
+	remainingCommonOffers := int(m.commonOfferCount.Load())
+	remainingPersonalOffers := int(m.personalOfferCount.Load())
 
 	nextOffer := m.offerQueue.Front()
 	offerIndex := -1
 
-	for nextOffer != nil && m.announcementQueue.getLen() > 0 {
-
-		offerIndex += 1
+	for nextOffer != nil {
 
 		// Periodicially yield the announcement queue lock to allow proxy
-		// announces a chance to enqueue.
-		if offerIndex > 0 && offerIndex%matcherYieldCount == 0 {
+		// announces a chance to enqueue. The yield is before the
+		// announcement counts are read, as the counts may change while
+		// the lock is released.
+		if offerIndex >= 0 && (offerIndex+1)%matcherYieldCount == 0 {
 			m.announcementQueueMutex.Unlock()
 			m.announcementQueueMutex.Lock()
 		}
+
+		hasCommonAnnouncements := m.announcementQueue.getCommonLen() > 0
+		hasPersonalAnnouncements := m.announcementQueue.getPersonalLen() > 0
+
+		if !(remainingCommonOffers > 0 && hasCommonAnnouncements) &&
+			!(remainingPersonalOffers > 0 && hasPersonalAnnouncements) {
+			break
+		}
+
+		offerIndex += 1
+		passMetrics.OffersVisited++
 
 		// nextOffer.Next must be invoked before any removeOfferEntry since
 		// container/list.remove clears list.Element.next.
@@ -759,6 +910,25 @@ func (m *Matcher) matchAllOffers() {
 		nextOffer = nextOffer.Next()
 
 		offerEntry := offer.Value.(*offerEntry)
+
+		// Note: a skipped offer is not dropped, as below, when its
+		// remaining deadline falls under m.offerMinimumDeadline. With no
+		// announcement to match, it remains enqueued until its Offer call
+		// exits at its full deadline.
+
+		if offerEntry.isPersonal() {
+			remainingPersonalOffers--
+			if !hasPersonalAnnouncements {
+				passMetrics.OffersWithoutEligibleQueue++
+				continue
+			}
+		} else {
+			remainingCommonOffers--
+			if !hasCommonAnnouncements {
+				passMetrics.OffersWithoutEligibleQueue++
+				continue
+			}
+		}
 
 		// Skip and remove this offer if its deadline has already passed or
 		// the context is canceled. There is no signal to the awaiting Offer
@@ -769,23 +939,58 @@ func (m *Matcher) matchAllOffers() {
 			continue
 		}
 
-		offerDeadline, _ := offerEntry.ctx.Deadline()
-		untilOfferDeadline := time.Until(offerDeadline)
+		offerDeadline, hasOfferDeadline := offerEntry.ctx.Deadline()
+		untilOfferDeadline := matcherPendingAnswersTTL
+		if hasOfferDeadline {
+			untilOfferDeadline = time.Until(offerDeadline)
+		}
 
 		// Drop this offer if it no longer has a sufficient remaining deadline
-		// for the proxy answer phase. This case signals Offer's answerChan
-		// so it can return immediately.
+		// for the proxy answer phase.
 
-		if m.offerMinimumDeadline > 0 &&
-			untilOfferDeadline < m.offerMinimumDeadline {
+		if untilOfferDeadline <= 0 ||
+			(m.offerMinimumDeadline > 0 && untilOfferDeadline < m.offerMinimumDeadline) {
 
 			m.removeOfferEntry(false, offerEntry)
-			offerEntry.answerChan <- &answerInfo{offerDropped: true}
+			m.completeOffer(offerEntry, &answerInfo{offerDropped: true})
 			continue
 		}
 
-		announcementEntry, announcementMatchIndex := m.matchOffer(offerEntry)
+		announcementEntry, announcementMatchIndex, matchHasQuality :=
+			m.matchOffer(offerEntry, &passMetrics)
 		if announcementEntry == nil {
+			continue
+		}
+		// Skip and discard abandoned announcements.
+		if matcherContextError(announcementEntry.ctx) != nil {
+			m.removeAnnouncementEntry(false, announcementEntry)
+			nextOffer = offer
+			offerIndex--
+			if offerEntry.isPersonal() {
+				remainingPersonalOffers++
+			} else {
+				remainingCommonOffers++
+			}
+			continue
+		}
+
+		// Recheck that this offer has not been abandoned and still has a sufficient
+		// remaining deadline for the proxy answer phase.
+		offerEntry.answerMutex.Lock()
+		if offerEntry.answerDone || offerEntry.ctx.Err() != nil {
+			offerEntry.answerMutex.Unlock()
+			m.removeOfferEntry(false, offerEntry)
+			continue
+		}
+		if hasOfferDeadline {
+			untilOfferDeadline = time.Until(offerDeadline)
+		}
+		if untilOfferDeadline <= 0 ||
+			(m.offerMinimumDeadline > 0 && untilOfferDeadline < m.offerMinimumDeadline) {
+
+			offerEntry.answerMutex.Unlock()
+			m.removeOfferEntry(false, offerEntry)
+			m.completeOffer(offerEntry, &answerInfo{offerDropped: true})
 			continue
 		}
 
@@ -807,8 +1012,9 @@ func (m *Matcher) matchAllOffers() {
 			OfferQueueSize:         m.offerQueue.Len(),
 			AnnouncementMatchIndex: announcementMatchIndex,
 			AnnouncementQueueSize:  m.announcementQueue.getLen(),
-			PendingAnswersSize:     m.pendingAnswers.ItemCount(),
+			PendingAnswersSize:     m.pendingAnswers.EstimatedSize(),
 			MatchDuration:          time.Since(startTime),
+			MatchHasQuality:        matchHasQuality,
 		}
 
 		offerEntry.matchMetrics.Store(matchMetrics)
@@ -823,25 +1029,22 @@ func (m *Matcher) matchAllOffers() {
 
 		m.removeAnnouncementEntry(false, announcementEntry)
 
-		expiry := lrucache.DefaultExpiration
-		deadline, ok := offerEntry.ctx.Deadline()
-		if ok {
-			expiry = time.Until(deadline)
-		}
-
 		key := m.pendingAnswerKey(
 			announcementEntry.announcement.ProxyID,
 			announcementEntry.announcement.ConnectionID)
 
+		offerEntry.pendingAnswerKey = key
 		m.pendingAnswers.Set(
 			key,
 			&pendingAnswer{
 				announcement: announcementEntry.announcement,
-				answerChan:   offerEntry.answerChan,
+				offerEntry:   offerEntry,
 			},
-			expiry)
+			untilOfferDeadline)
 
 		announcementEntry.offerChan <- offerEntry.offer
+		offerEntry.answerMutex.Unlock()
+		passMetrics.NoMatchPassCount = 0
 
 		// Remove the matched offer from the queue and match the next offer,
 		// now first in the queue.
@@ -850,7 +1053,8 @@ func (m *Matcher) matchAllOffers() {
 	}
 }
 
-func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
+func (m *Matcher) matchOffer(
+	offerEntry *offerEntry, metrics *MatcherMetrics) (*announcementEntry, int, bool) {
 
 	// Assumes the caller has the queue mutexes locked.
 
@@ -879,15 +1083,18 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 		compartmentIDs = offerProperties.CommonCompartmentIDs
 	}
 	if len(compartmentIDs) == 0 {
-		return nil, -1
+		return nil, -1, false
 	}
 
 	matchIterator := m.announcementQueue.startMatching(
 		isCommonCompartments, compartmentIDs)
+	if len(matchIterator.compartmentQueues) == 0 {
+		metrics.OffersWithoutEligibleQueue++
+	}
 
 	// Use the NAT traversal type counters to check if there's any preferred
-	// NAT match for this offer in the announcement queue. When there is, we
-	// will search beyond the first announcement.
+	// NAT match for this offer in the announcement queue. For non-priority
+	// proxies, stop at the first match if no preferred NAT match exists.
 
 	unlimitedNATCount, partiallyLimitedNATCount, strictlyLimitedNATCount :=
 		matchIterator.getNATCounts()
@@ -906,16 +1113,19 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 
 	var bestMatch *announcementEntry
 	bestMatchIndex := -1
+	firstMatchIndex := -1
 	bestMatchIsPriority := false
 	bestMatchNAT := false
+	bestMatchQuality := false
 
 	// matcherMaxProbe limits the linear search through the announcement queue
 	// to find a match. Currently, the queue implementation provides
 	// constant-time lookup for matching compartment IDs. Other matching
 	// aspects may require iterating over the queue items, including the
 	// strict same-country and ASN constraint and protocol version
-	// compatibility constraint. Best NAT match is not a strict constraint
-	// and uses a shorter search limit, matcherMaxPreferredNATProbe.
+	// compatibility constraint. Once a first match is found, use the shorter
+	// matcherMaxBetterMatchProbe limit, relative to that first match, to
+	// look for a better match: proxy quality or a preferred NAT match.
 
 	candidateIndex := -1
 	for candidateIndex <= matcherMaxProbe {
@@ -924,12 +1134,13 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 		if announcementEntry == nil {
 			break
 		}
+		metrics.AnnouncementsExamined++
 
 		if !isPriority && bestMatchIsPriority {
 
-			// There is a priority match, but it wasn't bestMatchNAT and we
+			// There is a priority match, but it wasn't bestMatchQuality and we
 			// continued to iterate. Now that isPriority is false, we're past the
-			// end of the priority items, so stop looking for any best NAT match
+			// end of the priority items, so stop looking for any better match
 			// and return the previous priority match. When there are zero
 			// priority items to begin with, this case should not be hit.
 			break
@@ -937,11 +1148,21 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 
 		candidateIndex += 1
 
+		// Stop when past the probe limit for a better match. This check
+		// precedes the following checks, which skip candidates, so that a
+		// run of skipped candidates doesn't extend the search up to
+		// matcherMaxProbe.
+
+		if bestMatch != nil &&
+			candidateIndex-firstMatchIndex > matcherMaxBetterMatchProbe {
+			break
+		}
+
 		// Skip and remove this announcement if its deadline has already
 		// passed. There is no signal to the awaiting Announce function, as
 		// it will exit based on the same ctx.
 
-		if announcementEntry.ctx.Err() != nil {
+		if matcherContextError(announcementEntry.ctx) != nil {
 			m.removeAnnouncementEntry(false, announcementEntry)
 			continue
 		}
@@ -996,7 +1217,8 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 
 		matchNAT := offerProperties.IsPreferredNATMatch(announcementProperties)
 
-		// Use proxy ASN quality as an alternative to preferred NAT matches.
+		// For priority proxies, prefer quality for the client's ASN over a
+		// preferred NAT match.
 		//
 		// The NAT matching logic depends on RFC5780 NAT discovery test
 		// results, which may not be entirely accurate, and may not be
@@ -1009,43 +1231,55 @@ func (m *Matcher) matchOffer(offerEntry *offerEntry) (*announcementEntry, int) {
 		// present, NAT compatibility is assumed, with the caveat that the
 		// client device and immediate router may not be the same.
 		//
+		// Check quality even when the NAT types are a preferred match.
+		//
 		// Limitations:
-		// - existsPreferredNATMatch doesn't reflect existence of matching
-		//   proxy ASN quality, so the NAT match probe can end prematurely.
-		// - IsPreferredNATMatch currently takes precedence over proxy ASN
-		//   quality.
+		// - Quality expiry is not specific to the client ASN: any quality
+		//   tunnel extends the TTL and resets the failed match count for the
+		//   proxy's whole entry, so a proxy may retain quality for an ASN
+		//   where it no longer works.
+		// - Proxies without quality for the client's ASN are passed over
+		//   when a nearby candidate has it, and so have less opportunity to
+		//   earn quality for that ASN.
 
-		if !matchNAT && isPriority {
-			matchNAT = m.config.ProxyQualityState.HasQuality(
+		matchQuality := false
+		if isPriority {
+			matchQuality = m.config.ProxyQualityState.HasQuality(
 				announcementEntry.announcement.ProxyID,
 				announcementEntry.announcement.Properties.GeoIPData.ASN,
 				offerProperties.GeoIPData.ASN)
 		}
 
-		// At this point, the candidate is a match. Determine if this is a new
-		// best match, either if there was no previous match, or this is a
-		// better NAT match.
+		// Prefer quality for the client's ASN, then a preferred NAT match.
+		// Keep the earlier candidate when the preference is the same.
 
-		if bestMatch == nil || (!bestMatchNAT && matchNAT) {
+		if bestMatch == nil ||
+			(!bestMatchQuality && matchQuality) ||
+			(!bestMatchQuality && !bestMatchNAT && matchNAT) {
 
+			if bestMatch == nil {
+				firstMatchIndex = candidateIndex
+			}
 			bestMatch = announcementEntry
 			bestMatchIndex = candidateIndex
 			bestMatchIsPriority = isPriority
 			bestMatchNAT = matchNAT
+			bestMatchQuality = matchQuality
 		}
 
-		// Stop as soon as we have the best possible match, or have reached
-		// the probe limit for preferred NAT matches.
+		// Stop when a priority proxy has quality for the client's ASN, or
+		// when the search limit is reached. For non-priority matches, also
+		// stop if the NAT match is preferred or no preferred NAT match exists.
 
-		if bestMatch != nil && (bestMatchNAT ||
-			!existsPreferredNATMatch ||
-			candidateIndex-bestMatchIndex >= matcherMaxPreferredNATProbe) {
+		if bestMatch != nil && (bestMatchQuality ||
+			(!bestMatchIsPriority && (bestMatchNAT || !existsPreferredNATMatch)) ||
+			candidateIndex-firstMatchIndex >= matcherMaxBetterMatchProbe) {
 
 			break
 		}
 	}
 
-	return bestMatch, bestMatchIndex
+	return bestMatch, bestMatchIndex, bestMatchQuality
 }
 
 // applyLoadLimit checks if the broker process is in the load limiting state
@@ -1061,7 +1295,8 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 	// heuristic check, and avoid queue lock contention.
 
 	announcementLen := m.announcementQueue.getLen()
-	offerLen := int(m.offerQueueLen.Load())
+	offerLen := int(
+		m.commonOfferCount.Load() + m.personalOfferCount.Load())
 
 	// When the load limit had been reached, and assuming the broker process
 	// is running only an in-proxy broker, it's likely, in practise, that
@@ -1080,9 +1315,17 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 	// and CPU in the load limiting state, similar to how the tunnel server
 	// continues to operate existing tunnels in the same state.
 	//
-	// The heuristic below of allowing when less than half the size of the
-	// larger queue puts a cap on the amount the shorter queue can continue
-	// to grow in the load limiting state, in the worst case.
+	// A request type is also allowed whenever its own queue is shorter than
+	// matcherLoadLimitQueueFloor. Otherwise, neither type would be allowed
+	// when the two queues are similar in length, including when both are
+	// empty, and no matches would be made until the load limiting state
+	// exits. With this floor, a queue that is being rejected shortens, due
+	// to matches and timeouts, until its request type is allowed again.
+	//
+	// The heuristic below puts a cap on the amount the shorter queue can
+	// continue to grow in the load limiting state, in the worst case: up to
+	// half the size of the larger queue, or up to
+	// matcherLoadLimitQueueFloor if that is greater.
 	//
 	// Limitation: in some scenarios that are expected to be rare, it can
 	// happen that allowed requests don't result in a match and memory
@@ -1090,24 +1333,47 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 
 	var allow bool
 	if isAnnouncement {
-		allow = announcementLen < offerLen/2
+		allow = announcementLen < matcherLoadLimitQueueFloor ||
+			announcementLen < offerLen/2
 	} else {
-		allow = offerLen < announcementLen/2
+		allow = offerLen < matcherLoadLimitQueueFloor ||
+			offerLen < announcementLen/2
 	}
 	if allow {
 		return nil
 	}
 
-	// Do not return a MatcherLimitError, as is done in applyIPLimits. A
-	// MatcherLimitError results in a Response.Limited error response, which
-	// causes a proxy to back off and a client to abort its dial; but in
-	// neither case is the broker client reset. The error returned here will
-	// result in a fast 404 response to the proxy or client, which will
-	// instead trigger a broker client reset, and a chance of moving to a
-	// different broker that is not overloaded.
+	// Do not return a MatcherLimitError, as is done in applyIPLimits.
 	//
-	// Limitation: the 404 response won't be distinguishable, in client or
-	// proxy diagnostics, from other error conditions.
+	// For an announce, a MatcherLimitError results in a Response.Limited
+	// error response, which causes the proxy to back off without resetting
+	// its broker client. The error returned here will instead result in a
+	// fast 404 response to the proxy, which will trigger a broker client
+	// reset, and a chance of moving to a different broker that is not
+	// overloaded.
+	//
+	// For an offer, the error returned here also results in a
+	// Response.Limited error response, which causes the client to abort its
+	// dial without resetting its broker client; see handleClientOffer.
+	//
+	// Limitation: the 404 response won't be distinguishable, in proxy
+	// diagnostics, from other error conditions; and the Response.Limited
+	// response won't be distinguishable, in client diagnostics, from the
+	// applyIPLimits cases.
+	//
+	// TODO: return a MatcherLimitError for announces? A common pairing
+	// proxy that moves to a different broker does not move back when the
+	// load limiting state exits, while one that backs off continues to
+	// announce to this broker. A personal pairing proxy does return to its
+	// first broker, after InproxyProxyPersonalReturnHomePeriod; and if it
+	// backed off instead, it would not be enqueued at any broker, and its
+	// client could not be matched with it. A proxy may send both common
+	// and personal compartment announces using the same broker client,
+	// and a 404 for either one resets that broker client, so the two
+	// announce types would need to be handled together. One option is to
+	// return a MatcherLimitError for common compartment announces, and to
+	// allow personal compartment announces, which are not expected to be a
+	// significant part of the queue, up to a maximum number enqueued.
 	//
 	// TODO: add a new Response.LoadLimited flag which the proxy/client can
 	// use use log a distinct error and also ensure that it doesn't reselect
@@ -1140,7 +1406,7 @@ func (m *Matcher) applyIPLimits(
 	// Assumes m.announcementQueueMutex or m.offerQueueMutex is locked.
 
 	var entryCountByIP map[string]int
-	var queueRateLimiters *lrucache.Cache
+	var queueRateLimiters *lrucache.LRUCache[string, *rate.Limiter]
 	var limitEntryCount int
 	var quantity int
 	var interval time.Duration
@@ -1207,8 +1473,19 @@ func (m *Matcher) applyIPLimits(
 
 func (m *Matcher) addAnnouncementEntry(announcementEntry *announcementEntry) error {
 
+	err := matcherContextError(announcementEntry.ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+
 	m.announcementQueueMutex.Lock()
 	defer m.announcementQueueMutex.Unlock()
+
+	// The announcement may have been abandoned while waiting for the queue lock.
+	err = matcherContextError(announcementEntry.ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	// Ensure the queue doesn't grow larger than the max size.
 	if m.announcementQueue.getLen() >= matcherAnnouncementQueueMaxSize {
@@ -1231,7 +1508,7 @@ func (m *Matcher) addAnnouncementEntry(announcementEntry *announcementEntry) err
 	// Ensure no single peer IP can enqueue a large number of entries or
 	// rapidly enqueue beyond the configured rate.
 	isAnnouncement := true
-	err := m.applyIPLimits(
+	err = m.applyIPLimits(
 		isAnnouncement,
 		isExempt,
 		announcementEntry.limitIP)
@@ -1291,22 +1568,30 @@ func (m *Matcher) removeAnnouncementEntry(aborting bool, announcementEntry *anno
 		// a failure signal to the waiting Offer, so the client doesn't wait
 		// longer than necessary.
 
-		key := m.pendingAnswerKey(
+		m.AnswerError(
 			announcementEntry.announcement.ProxyID,
 			announcementEntry.announcement.ConnectionID)
-
-		pendingAnswerValue, ok := m.pendingAnswers.Get(key)
-		if ok {
-			close(pendingAnswerValue.(*pendingAnswer).answerChan)
-			m.pendingAnswers.Delete(key)
-		}
 	}
 }
 
 func (m *Matcher) addOfferEntry(offerEntry *offerEntry) error {
 
+	// TODO: Keep enqueue handlers from blocking on a full matcher pass.
+	// Consider appending to intake lists under a distinct lock.
+
+	err := matcherContextError(offerEntry.ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+
 	m.offerQueueMutex.Lock()
 	defer m.offerQueueMutex.Unlock()
+
+	// The offer may have been abandoned while waiting for the queue lock.
+	err = matcherContextError(offerEntry.ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	// Ensure the queue doesn't grow larger than the max size.
 	if m.offerQueue.Len() >= matcherOfferQueueMaxSize {
@@ -1316,7 +1601,7 @@ func (m *Matcher) addOfferEntry(offerEntry *offerEntry) error {
 	// Ensure no single peer IP can enqueue a large number of entries or
 	// rapidly enqueue beyond the configured rate.
 	isAnnouncement := false
-	err := m.applyIPLimits(
+	err = m.applyIPLimits(
 		isAnnouncement, false, offerEntry.limitIP)
 	if err != nil {
 		return errors.Trace(err)
@@ -1330,7 +1615,11 @@ func (m *Matcher) addOfferEntry(offerEntry *offerEntry) error {
 	}
 
 	offerEntry.queueReference = m.offerQueue.PushBack(offerEntry)
-	m.offerQueueLen.Add(1)
+	if offerEntry.isPersonal() {
+		m.personalOfferCount.Add(1)
+	} else {
+		m.commonOfferCount.Add(1)
+	}
 
 	m.offerQueueEntryCountByIP[offerEntry.limitIP] += 1
 
@@ -1344,9 +1633,16 @@ func (m *Matcher) addOfferEntry(offerEntry *offerEntry) error {
 
 func (m *Matcher) removeOfferEntry(aborting bool, offerEntry *offerEntry) {
 
+	// TODO: To reduce queue lock contention, let cancelled offer/announce handlers
+	// return without acquiring the queue lock. Clean up abandoned entries
+	// independently of matching.
+
 	// In the aborting case, the queue isn't already locked. Otherise, assume
 	// it is locked.
 	if aborting {
+		if offerEntry.dequeued.Load() {
+			return
+		}
 		m.offerQueueMutex.Lock()
 		defer m.offerQueueMutex.Unlock()
 	}
@@ -1356,7 +1652,11 @@ func (m *Matcher) removeOfferEntry(aborting bool, offerEntry *offerEntry) {
 	}
 
 	m.offerQueue.Remove(offerEntry.queueReference)
-	m.offerQueueLen.Add(-1)
+	if offerEntry.isPersonal() {
+		m.personalOfferCount.Add(-1)
+	} else {
+		m.commonOfferCount.Add(-1)
+	}
 
 	offerEntry.queueReference = nil
 
@@ -1366,6 +1666,21 @@ func (m *Matcher) removeOfferEntry(aborting bool, offerEntry *offerEntry) {
 	if m.offerQueueEntryCountByIP[offerEntry.limitIP] == 0 {
 		delete(m.offerQueueEntryCountByIP, offerEntry.limitIP)
 	}
+
+	// Record the dequeue, which allows the offer handler to avoid a queue lock
+	// in some scenarios.
+	offerEntry.dequeued.Store(true)
+}
+
+func matcherContextError(ctx context.Context) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 func (m *Matcher) pendingAnswerKey(proxyID ID, connectionID ID) string {
@@ -1383,12 +1698,15 @@ func (m *Matcher) pendingAnswerKey(proxyID ID, connectionID ID) string {
 // personal compartment ID, providing efficient iteration over announcements
 // matching a specified list of compartment IDs. announcementMultiQueue and
 // its underlying data structures are not safe for concurrent access, with the
-// exception of announcementMultiQueue.getLen.
+// exception of announcementMultiQueue.getLen, getCommonLen and
+// getPersonalLen.
 type announcementMultiQueue struct {
 	priorityCommonCompartmentQueues map[ID]*announcementCompartmentQueue
 	commonCompartmentQueues         map[ID]*announcementCompartmentQueue
 	personalCompartmentQueues       map[ID]*announcementCompartmentQueue
 	totalEntries                    atomic.Int64
+	commonEntries                   atomic.Int64
+	personalEntries                 atomic.Int64
 	iterator                        *announcementMatchIterator
 }
 
@@ -1439,6 +1757,18 @@ func newAnnouncementMultiQueue() *announcementMultiQueue {
 
 func (q *announcementMultiQueue) getLen() int {
 	return int(q.totalEntries.Load())
+}
+
+// getCommonLen returns the number of announcements in common compartment
+// queues, including priority queues.
+func (q *announcementMultiQueue) getCommonLen() int {
+	return int(q.commonEntries.Load())
+}
+
+// getPersonalLen returns the number of announcements in personal compartment
+// queues.
+func (q *announcementMultiQueue) getPersonalLen() int {
+	return int(q.personalEntries.Load())
 }
 
 func (q *announcementMultiQueue) enqueue(announcementEntry *announcementEntry) error {
@@ -1509,6 +1839,11 @@ func (q *announcementMultiQueue) enqueue(announcementEntry *announcementEntry) e
 	}
 
 	q.totalEntries.Add(1)
+	if isCommonCompartment {
+		q.commonEntries.Add(1)
+	} else {
+		q.personalEntries.Add(1)
+	}
 
 	announcementEntry.queueReference = announcementQueueReference{
 		multiQueue:       q,
@@ -1556,6 +1891,11 @@ func (r *announcementQueueReference) dequeue() bool {
 	}
 
 	r.multiQueue.totalEntries.Add(-1)
+	if r.compartmentQueue.isCommonCompartment {
+		r.multiQueue.commonEntries.Add(-1)
+	} else {
+		r.multiQueue.personalEntries.Add(-1)
+	}
 
 	// Mark as dequeued.
 	r.entry = nil

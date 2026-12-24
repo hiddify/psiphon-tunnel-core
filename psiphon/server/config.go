@@ -20,6 +20,7 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -27,6 +28,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -34,16 +36,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	tls "github.com/Psiphon-Labs/psiphon-tls"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/accesscontrol"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/crypto/ssh"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/light"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/osl"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/proxyheader"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tactics"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/values"
 	"golang.org/x/crypto/nacl/box"
 )
@@ -161,7 +166,13 @@ type Config struct {
 	// "FRONTED-MEEK-CDN-OSSH", "FRONTED-MEEK-QUIC-OSSH",
 	// "FRONTED-MEEK-CDN-QUIC-OSSH", "FRONTED-MEEK-HTTP-OSSH",
 	// "FRONTED-MEEK-CDN-HTTP-OSSH", "QUIC-OSSH", "TAPDANCE-OSSH",
-	// "CONJURE-OSSH", and "SHADOWSOCKS-OSSH".
+	// "CONJURE-OSSH", "SHADOWSOCKS-OSSH",
+	// "LIGHT-TLS-TLS-SSH", "LIGHT-TLS-QUIC-SSH", "LIGHT-QUIC-TLS-SSH",
+	// and "LIGHT-QUIC-QUIC-SSH".
+	//
+	// Only one Light listener per egress transport (proxy to server) may be
+	// configured. Each supports both ingress transports (client to proxy).
+	// Per-listener Light settings must use the protocol name configured here.
 	TunnelProtocolPorts map[string]int `json:",omitempty"`
 
 	// TunnelProtocolPassthroughAddresses specifies passthrough addresses to be
@@ -171,8 +182,25 @@ type Config struct {
 	//
 	// TunnelProtocolPassthroughAddresses is supported for:
 	// "TLS-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH",
-	// "UNFRONTED-MEEK-SESSION-TICKET-OSSH", "UNFRONTED-MEEK-OSSH".
+	// "UNFRONTED-MEEK-SESSION-TICKET-OSSH", "UNFRONTED-MEEK-OSSH",
+	// "LIGHT-TLS-TLS-SSH", and "LIGHT-QUIC-TLS-SSH".
+	// It is required for every configured Light TLS egress listener.
 	TunnelProtocolPassthroughAddresses map[string]string `json:",omitempty"`
+
+	// LightCertificate is a TLS certificate shared by Light tunnel protocol listeners.
+	LightCertificate string `json:",omitempty"`
+
+	// LightPrivateKey is the private key for LightCertificate.
+	LightPrivateKey string `json:",omitempty"`
+
+	// LightRootObfuscationSecret is used to derive Light protocol obfuscation secrets.
+	LightRootObfuscationSecret string `json:",omitempty"`
+
+	// TODO: support multiple issuer keys to allow overlap during key rotation.
+
+	// LightTrustedProxyAuthorizationPublicKey verifies trusted proxy
+	// authorizations included in proxy reports.
+	LightTrustedProxyAuthorizationPublicKey string `json:",omitempty"`
 
 	// LegacyPassthrough indicates whether to expect legacy passthrough messages
 	// from clients attempting to connect. This should be set for existing/legacy
@@ -216,7 +244,8 @@ type Config struct {
 
 	// ObfuscatedSSHKey is the secret key for use in the Obfuscated
 	// SSH protocol. The same secret key is used for all protocols,
-	// run by this server instance, which use Obfuscated SSH.
+	// run by this server instance, which use Obfuscated SSH. It also
+	// seeds SSH KEX randomization for the SSH protocol.
 	ObfuscatedSSHKey string `json:",omitempty"`
 
 	// ShadowsocksKey is the secret key for use in the Shadowsocks
@@ -265,6 +294,12 @@ type Config struct {
 	// MeekServerCertificate parameter.
 	MeekServerPrivateKey string `json:",omitempty"`
 
+	// UseECDSAWebServerCertificates specifies that generated, self-signed
+	// TLS certificates for meek, TLS-OSSH, and IETF QUIC use ECDSA P-256
+	// keys instead of RSA. gQUIC and UNFRONTED-MEEK-SESSION-TICKET-OSSH
+	// always use RSA.
+	UseECDSAWebServerCertificates bool `json:",omitempty"`
+
 	// MeekProxyForwardedForHeaders is a list of HTTP headers which
 	// may be added by downstream HTTP proxies or CDNs in front
 	// of clients. These headers supply the original client IP
@@ -296,7 +331,8 @@ type Config struct {
 	MeekSkipExtendedTurnAroundThresholdBytes *int `json:",omitempty"`
 
 	// MeekMaxSessionStalenessMilliseconds specifies the TTL for meek sessions.
-	// The default is MEEK_DEFAULT_MAX_SESSION_STALENESS.
+	// The default is MEEK_DEFAULT_MAX_SESSION_STALENESS. When meek tunnels
+	// are enabled, this must be less than SSH_CONNECTION_PRE_API_READ_DEADLINE.
 	MeekMaxSessionStalenessMilliseconds *int `json:",omitempty"`
 
 	// MeekHTTPClientIOTimeoutMilliseconds specifies meek HTTP server I/O
@@ -431,6 +467,23 @@ type Config struct {
 	// tun.ServerConfig.SessionIdleExpirySeconds.
 	PacketTunnelSessionIdleExpirySeconds int `json:",omitempty"`
 
+	// PacketTunnelExcludedIPv4Subnets specifies
+	// tun.ServerConfig.ExcludedIPv4Subnets, in CIDR notation. LoadConfig
+	// fails if the subnets don't pass tun.ValidateExcludedIPv4Subnets.
+	// psiphond also doesn't start when the excluded subnets, configured and
+	// discovered, leave too few client addresses; see the tun package
+	// comment.
+	PacketTunnelExcludedIPv4Subnets []string `json:",omitempty"`
+
+	// PacketTunnelDisableHostSubnetDiscovery sets
+	// tun.ServerConfig.DisableHostSubnetDiscovery. When host subnet discovery
+	// fails, or finds a host configuration that exclusion can't work around,
+	// psiphond doesn't start; set this to start without discovery. Without
+	// discovery, host subnets aren't excluded; see
+	// tun.ServerConfig.DisableHostSubnetDiscovery for what that means on a
+	// host whose private network contains 10.0.0.1.
+	PacketTunnelDisableHostSubnetDiscovery bool `json:",omitempty"`
+
 	// PacketTunnelSudoNetworkConfigCommands sets
 	// tun.ServerConfig.SudoNetworkConfigCommands,
 	// packetman.Config.SudoNetworkConfigCommands, and
@@ -505,8 +558,8 @@ type Config struct {
 	// addition to logging events.
 	BlocklistActive bool `json:",omitempty"`
 
-	// AllowBogons disables port forward bogon checks. This should be used only
-	// for testing.
+	// AllowBogons disables port forward bogon and server IP address checks.
+	// This should be used only for testing.
 	AllowBogons bool `json:",omitempty"`
 
 	// EnableSteeringIPs enables meek server steering IP support.
@@ -534,6 +587,17 @@ type Config struct {
 	// parameters are required.
 	MeekServerInproxyBrokerOnly bool `json:",omitempty"`
 
+	// InproxyBrokerHTTP2MaxConcurrentStreams specifies the maximum number of
+	// concurrent streams per HTTP/2 connection to a meek server hosting an
+	// in-proxy broker. If not specified, the default is 1500.
+	InproxyBrokerHTTP2MaxConcurrentStreams int `json:",omitempty"`
+
+	// InproxyObfuscationAntiReplayHistorySize specifies the size of a brokers
+	// replay history. See common/inproxy.newObfuscationReplayHistory for
+	// more details. If not specified, a default value is used. Specify a
+	// negative value to disable history.
+	InproxyObfuscationAntiReplayHistorySize int `json:",omitempty"`
+
 	// InproxyBrokerSessionPrivateKey specifies the broker's in-proxy session
 	// private key and derived public key used by in-proxy clients and
 	// proxies. This value is required when running an in-proxy broker.
@@ -548,6 +612,18 @@ type Config struct {
 	// used to verify Psiphon server entry signature. This value is required
 	// when running an in-proxy broker.
 	InproxyBrokerServerEntrySignaturePublicKey string `json:",omitempty"`
+
+	// InproxyBrokerPendingSessionsMaxSize, and the following session
+	// parameters, specify the sizes and TTLs of the broker's session
+	// caches. Sessions with in-proxy and DSL clients, and sessions with
+	// proxies and servers, are cached separately, as are sessions that are
+	// not yet established. When 0, defaults are used. These parameters are
+	// not applied upon hot reload.
+	InproxyBrokerPendingSessionsMaxSize        int `json:",omitempty"`
+	InproxyBrokerClientSessionsMaxSize         int `json:",omitempty"`
+	InproxyBrokerClientSessionsTTLSeconds      int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsMaxSize    int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsTTLSeconds int `json:",omitempty"`
 
 	// InproxyBrokerAllowCommonASNMatching overrides the default broker
 	// matching behavior which doesn't match non-personal in-proxy clients
@@ -635,6 +711,7 @@ type Config struct {
 	providerID                                     string
 	frontingProviderID                             string
 	region                                         string
+	packetTunnelExcludedIPv4Subnets                []*net.IPNet
 	serverEntryTag                                 string
 	runningProtocols                               []string
 	runningOnlyInproxyBroker                       bool
@@ -730,7 +807,7 @@ func (config *Config) GetRegion() string {
 	return config.region
 }
 
-// GetServerEntryTag adds a log field for the server entry tag associated with
+// AddServerEntryTag adds a log field for the server entry tag associated with
 // the server.
 //
 // Limitation: for servers with more than one entry in OwnEncodedServerEntries,
@@ -742,10 +819,28 @@ func (config *Config) AddServerEntryTag(logFields LogFields) {
 	}
 }
 
-// GetRunningProtocols returns the list of protcols this server is running.
+// GetRunningProtocols returns the protocols this server is running,
+// including implicit Light ingress variants.
 // The caller must not mutate the return value.
 func (config *Config) GetRunningProtocols() []string {
 	return config.runningProtocols
+}
+
+func getLightTunnelProtocolIngressVariants(tunnelProtocol string) []string {
+	switch {
+	case protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol):
+		return []string{
+			protocol.TUNNEL_PROTOCOL_LIGHT_TLS_TLS_SSH,
+			protocol.TUNNEL_PROTOCOL_LIGHT_QUIC_TLS_SSH,
+		}
+	case protocol.TunnelProtocolUsesLightQUICEgress(tunnelProtocol):
+		return []string{
+			protocol.TUNNEL_PROTOCOL_LIGHT_TLS_QUIC_SSH,
+			protocol.TUNNEL_PROTOCOL_LIGHT_QUIC_QUIC_SSH,
+		}
+	default:
+		return []string{tunnelProtocol}
+	}
 }
 
 // GetRunningOnlyInproxyBroker indicates if the server is running only the
@@ -778,6 +873,30 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 
 	if config.ServerIPAddress == "" {
 		return nil, errors.TraceNew("ServerIPAddress is required")
+	}
+
+	for _, s := range config.PacketTunnelExcludedIPv4Subnets {
+		_, subnet, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
+		}
+		config.packetTunnelExcludedIPv4Subnets = append(
+			config.packetTunnelExcludedIPv4Subnets, subnet)
+	}
+	err = tun.ValidateExcludedIPv4Subnets(config.packetTunnelExcludedIPv4Subnets)
+	if err != nil {
+		return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
+	}
+
+	if config.InproxyBrokerHTTP2MaxConcurrentStreams < 0 ||
+		uint64(config.InproxyBrokerHTTP2MaxConcurrentStreams) > math.MaxUint32 {
+		return nil, errors.TraceNew("invalid InproxyBrokerHTTP2MaxConcurrentStreams")
+	}
+
+	if config.InproxyObfuscationAntiReplayHistorySize > 0 &&
+		(config.InproxyObfuscationAntiReplayHistorySize < 1_000_000 ||
+			config.InproxyObfuscationAntiReplayHistorySize > 1_000_000_000) {
+		return nil, errors.TraceNew("invalid InproxyObfuscationAntiReplayHistorySize")
 	}
 
 	if config.MeekServerRunInproxyBroker {
@@ -831,6 +950,7 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 
 	config.runningProtocols = []string{}
 	config.runningOnlyInproxyBroker = config.MeekServerRunInproxyBroker
+	var lightTLSListening, lightQUICListening bool
 
 	for tunnelProtocol := range config.TunnelProtocolPorts {
 		if !common.Contains(protocol.SupportedTunnelProtocols, tunnelProtocol) {
@@ -876,12 +996,73 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 					tunnelProtocol)
 			}
 		}
+
+		if protocol.TunnelProtocolUsesLight(tunnelProtocol) {
+			if protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol) {
+				if config.TunnelProtocolPassthroughAddresses[tunnelProtocol] == "" {
+					return nil, errors.Tracef(
+						"Tunnel protocol %s requires a passthrough address", tunnelProtocol)
+				}
+				if lightTLSListening {
+					return nil, errors.TraceNew(
+						"multiple Light TLS listeners")
+				}
+				lightTLSListening = true
+			} else if protocol.TunnelProtocolUsesLightQUICEgress(
+				tunnelProtocol) {
+
+				if lightQUICListening {
+					return nil, errors.TraceNew(
+						"multiple Light QUIC listeners")
+				}
+				lightQUICListening = true
+			}
+
+			if config.LightCertificate == "" ||
+				config.LightPrivateKey == "" ||
+				config.LightRootObfuscationSecret == "" {
+
+				return nil, errors.Tracef(
+					"Tunnel protocol %s requires LightCertificate, LightPrivateKey, LightRootObfuscationSecret",
+					tunnelProtocol)
+			}
+			_, err := tls.X509KeyPair(
+				[]byte(config.LightCertificate),
+				[]byte(config.LightPrivateKey))
+			if err != nil {
+				return nil, errors.TraceNew(
+					"invalid LightCertificate or LightPrivateKey")
+			}
+			secret, err := hex.DecodeString(
+				config.LightRootObfuscationSecret)
+			if err != nil ||
+				len(secret) != light.TunnelRootObfuscationSecretSize {
+
+				return nil, errors.TraceNew(
+					"invalid LightRootObfuscationSecret")
+			}
+		}
 		if protocol.TunnelProtocolUsesMeekHTTP(tunnelProtocol) ||
 			protocol.TunnelProtocolUsesMeekHTTPS(tunnelProtocol) {
 			if config.MeekCookieEncryptionPrivateKey == "" || config.MeekObfuscatedKey == "" {
 				return nil, errors.Tracef(
 					"Tunnel protocol %s requires MeekCookieEncryptionPrivateKey, MeekObfuscatedKey",
 					tunnelProtocol)
+			}
+		}
+		if protocol.TunnelProtocolUsesMeek(tunnelProtocol) {
+			// meekConn.SetDeadline only accepts deadlines beyond the session
+			// staleness. The margin covers the clock reads between setting
+			// and checking the deadline.
+			maxSessionStalenessMilliseconds := int(MEEK_DEFAULT_MAX_SESSION_STALENESS / time.Millisecond)
+			if config.MeekMaxSessionStalenessMilliseconds != nil {
+				maxSessionStalenessMilliseconds = *config.MeekMaxSessionStalenessMilliseconds
+			}
+			maxMilliseconds := int((SSH_CONNECTION_PRE_API_READ_DEADLINE - time.Second) / time.Millisecond)
+			if maxSessionStalenessMilliseconds <= 0 || maxSessionStalenessMilliseconds > maxMilliseconds {
+				return nil, errors.Tracef(
+					"Tunnel protocol %s requires MeekMaxSessionStalenessMilliseconds in the range 1 to %d",
+					tunnelProtocol, maxMilliseconds)
 			}
 		}
 
@@ -909,19 +1090,50 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 			}
 		}
 
-		config.runningProtocols = append(config.runningProtocols, tunnelProtocol)
+		config.runningProtocols = append(
+			config.runningProtocols,
+			getLightTunnelProtocolIngressVariants(tunnelProtocol)...)
 		config.runningOnlyInproxyBroker = false
+	}
+
+	if config.LightTrustedProxyAuthorizationPublicKey != "" {
+		publicKey, err := base64.StdEncoding.DecodeString(
+			config.LightTrustedProxyAuthorizationPublicKey)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if len(publicKey) != ed25519.PublicKeySize {
+			return nil, errors.TraceNew(
+				"invalid LightTrustedProxyAuthorizationPublicKey")
+		}
 	}
 
 	for tunnelProtocol, address := range config.TunnelProtocolPassthroughAddresses {
 		if !protocol.TunnelProtocolSupportsPassthrough(tunnelProtocol) {
 			return nil, errors.Tracef("Passthrough unsupported tunnel protocol: %s", tunnelProtocol)
 		}
+		if _, ok := config.TunnelProtocolPorts[tunnelProtocol]; !ok &&
+			protocol.TunnelProtocolUsesLight(tunnelProtocol) {
+
+			return nil, errors.Tracef(
+				"Passthrough configured for missing Light listener: %s",
+				tunnelProtocol)
+		}
 		_, _, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, errors.Tracef(
 				"Tunnel protocol %s passthrough address %s invalid: %s",
 				tunnelProtocol, address, err)
+		}
+	}
+
+	for tunnelProtocol := range config.IptablesAcceptRateLimitTunnelProtocolRateLimits {
+		if _, ok := config.TunnelProtocolPorts[tunnelProtocol]; !ok &&
+			protocol.TunnelProtocolUsesLight(tunnelProtocol) {
+
+			return nil, errors.Tracef(
+				"iptables rate limit configured for missing Light listener: %s",
+				tunnelProtocol)
 		}
 	}
 
@@ -1149,6 +1361,8 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 	usingMeek := false
 	usingTLSOSSH := false
 	usingInproxy := false
+	usingLight := false
+	var lightTLSListening, lightQUICListening bool
 
 	for tunnelProtocol, port := range params.TunnelProtocolPorts {
 
@@ -1172,6 +1386,35 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 
 		if protocol.TunnelProtocolUsesInproxy(tunnelProtocol) {
 			usingInproxy = true
+		}
+
+		if protocol.TunnelProtocolUsesLight(tunnelProtocol) {
+			usingLight = true
+
+			// The port is signed, as a uint16, in the dial authorization.
+			if port < 1 || port > 65535 {
+				return nil, nil, nil, nil, nil, errors.TraceNew(
+					"invalid Light listener port")
+			}
+			if protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol) {
+				if lightTLSListening {
+					return nil, nil, nil, nil, nil, errors.TraceNew(
+						"multiple Light TLS listeners")
+				}
+				if params.TunnelProtocolPassthroughAddresses[tunnelProtocol] == "" {
+					return nil, nil, nil, nil, nil, errors.TraceNew(
+						"missing Light TLS passthrough address")
+				}
+				lightTLSListening = true
+			} else if protocol.TunnelProtocolUsesLightQUICEgress(
+				tunnelProtocol) {
+
+				if lightQUICListening {
+					return nil, nil, nil, nil, nil, errors.TraceNew(
+						"multiple Light QUIC listeners")
+				}
+				lightQUICListening = true
+			}
 		}
 	}
 
@@ -1259,6 +1502,28 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 		meekObfuscatedKey = hex.EncodeToString(meekObfuscatedKeyBytes)
 	}
 
+	// Light tunnel config
+
+	var lightCertificate, lightPrivateKey, lightVerifyPin,
+		lightRootObfuscationSecret string
+	var lightRootObfuscationSecretBytes []byte
+
+	if usingLight {
+		lightCertificate, lightPrivateKey, lightVerifyPin, err =
+			common.GenerateWebServerCertificate(values.GetHostName(), false)
+		if err != nil {
+			return nil, nil, nil, nil, nil, errors.Trace(err)
+		}
+
+		lightRootObfuscationSecretBytes, err = common.MakeSecureRandomBytes(
+			light.TunnelRootObfuscationSecretSize)
+		if err != nil {
+			return nil, nil, nil, nil, nil, errors.Trace(err)
+		}
+		lightRootObfuscationSecret =
+			hex.EncodeToString(lightRootObfuscationSecretBytes)
+	}
+
 	// Inproxy config
 
 	var inproxyServerSessionPublicKey,
@@ -1336,8 +1601,11 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 		ObfuscatedSSHKey:                   obfuscatedSSHKey,
 		TunnelProtocolPorts:                params.TunnelProtocolPorts,
 		TunnelProtocolPassthroughAddresses: params.TunnelProtocolPassthroughAddresses,
+		LightCertificate:                   lightCertificate,
+		LightPrivateKey:                    lightPrivateKey,
+		LightRootObfuscationSecret:         lightRootObfuscationSecret,
 		DNSResolverIPAddress:               "8.8.8.8",
-		UDPInterceptUdpgwServerAddress:     "127.0.0.1:7300",
+		UDPInterceptUdpgwServerAddress:     protocol.DEFAULT_UDPGW_INTERCEPT_ADDRESS,
 		MeekCookieEncryptionPrivateKey:     meekCookieEncryptionPrivateKey,
 		MeekObfuscatedKey:                  meekObfuscatedKey,
 		MeekProhibitedHeaders:              nil,
@@ -1432,44 +1700,48 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 
 	var frontingProviderID string
 
-	for tunnelProtocol := range params.TunnelProtocolPorts {
+	for configuredTunnelProtocol := range params.TunnelProtocolPorts {
+		for _, tunnelProtocol := range getLightTunnelProtocolIngressVariants(
+			configuredTunnelProtocol) {
 
-		capability := protocol.GetCapability(tunnelProtocol)
+			capability := protocol.GetCapability(tunnelProtocol)
 
-		// In-proxy tunnel protocol capabilities don't include
-		// v1/-PASSTHROUGHv2 suffixes; see comments in ServerEntry.hasCapability.
-		if !protocol.TunnelProtocolUsesInproxy(tunnelProtocol) {
+			// In-proxy and Light tunnel protocol capabilities don't include
+			// v1/-PASSTHROUGHv2 suffixes; see comments in ServerEntry.hasCapability.
+			if !protocol.TunnelProtocolUsesInproxy(tunnelProtocol) &&
+				!protocol.TunnelProtocolUsesLight(tunnelProtocol) {
 
-			// Note: do not add passthrough annotation if HTTP unfronted meek
-			// because it would result in an invalid capability.
-			if params.Passthrough &&
-				protocol.TunnelProtocolSupportsPassthrough(tunnelProtocol) &&
-				tunnelProtocol != protocol.TUNNEL_PROTOCOL_UNFRONTED_MEEK {
+				// Note: do not add passthrough annotation if HTTP unfronted meek
+				// because it would result in an invalid capability.
+				if params.Passthrough &&
+					protocol.TunnelProtocolSupportsPassthrough(tunnelProtocol) &&
+					tunnelProtocol != protocol.TUNNEL_PROTOCOL_UNFRONTED_MEEK {
 
-				if !params.LegacyPassthrough {
-					capability += "-PASSTHROUGH-v2"
-				} else {
-					capability += "-PASSTHROUGH"
+					if !params.LegacyPassthrough {
+						capability += "-PASSTHROUGH-v2"
+					} else {
+						capability += "-PASSTHROUGH"
+					}
+				}
+
+				if tunnelProtocol == protocol.TUNNEL_PROTOCOL_QUIC_OBFUSCATED_SSH &&
+					!params.EnableGQUIC {
+
+					capability += "v1"
 				}
 			}
 
-			if tunnelProtocol == protocol.TUNNEL_PROTOCOL_QUIC_OBFUSCATED_SSH &&
-				!params.EnableGQUIC {
+			capabilities = append(capabilities, capability)
 
-				capability += "v1"
+			if params.TacticsRequestPublicKey != "" && params.TacticsRequestObfuscatedKey != "" &&
+				protocol.TunnelProtocolSupportsTactics(tunnelProtocol) {
+
+				capabilities = append(capabilities, protocol.GetTacticsCapability(tunnelProtocol))
 			}
-		}
 
-		capabilities = append(capabilities, capability)
-
-		if params.TacticsRequestPublicKey != "" && params.TacticsRequestObfuscatedKey != "" &&
-			protocol.TunnelProtocolSupportsTactics(tunnelProtocol) {
-
-			capabilities = append(capabilities, protocol.GetTacticsCapability(tunnelProtocol))
-		}
-
-		if protocol.TunnelProtocolUsesFrontedMeek(tunnelProtocol) {
-			frontingProviderID = params.FrontingProviderID
+			if protocol.TunnelProtocolUsesFrontedMeek(tunnelProtocol) {
+				frontingProviderID = params.FrontingProviderID
+			}
 		}
 	}
 
@@ -1479,12 +1751,21 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 	// - Only one meek port may be specified per server entry.
 	// - Neither fronted meek nor Conjuure protocols are supported here.
 
-	var sshPort, obfuscatedSSHPort, meekPort, obfuscatedSSHQUICPort, tlsOSSHPort, shadowsocksPort int
+	var sshPort, obfuscatedSSHPort, meekPort, obfuscatedSSHQUICPort,
+		tlsOSSHPort, shadowsocksPort, lightTlsSSHPort, lightQuicSSHPort int
 	var inproxySSHPort, inproxyOSSHPort, inproxyQUICPort, inproxyMeekPort, inproxyTlsOSSHPort, inproxyShadowsocksPort int
 
 	for tunnelProtocol, port := range params.TunnelProtocolPorts {
 
 		if !protocol.TunnelProtocolUsesInproxy(tunnelProtocol) {
+			if protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol) {
+				lightTlsSSHPort = port
+				continue
+			}
+			if protocol.TunnelProtocolUsesLightQUICEgress(tunnelProtocol) {
+				lightQuicSSHPort = port
+				continue
+			}
 			switch tunnelProtocol {
 			case protocol.TUNNEL_PROTOCOL_TLS_OBFUSCATED_SSH:
 				tlsOSSHPort = port
@@ -1518,6 +1799,53 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 			case protocol.TUNNEL_PROTOCOL_SHADOWSOCKS_OSSH:
 				inproxyShadowsocksPort = port
 			}
+		}
+	}
+
+	var lightDialAuthorization []byte
+	if usingLight {
+		if params.ServerEntrySignaturePublicKey == "" ||
+			params.ServerEntrySignaturePrivateKey == "" {
+
+			return nil, nil, nil, nil, nil, errors.TraceNew(
+				"Light tunnel protocols require server entry signature keys")
+		}
+
+		signaturePrivateKey, err := base64.StdEncoding.DecodeString(
+			params.ServerEntrySignaturePrivateKey)
+		if err != nil {
+			return nil, nil, nil, nil, nil, errors.Trace(err)
+		}
+		if len(signaturePrivateKey) != ed25519.PrivateKeySize {
+			return nil, nil, nil, nil, nil, errors.TraceNew(
+				"invalid server entry signature private key")
+		}
+
+		verifyPin, err := base64.StdEncoding.DecodeString(
+			lightVerifyPin)
+		if err != nil {
+			return nil, nil, nil, nil, nil, errors.Trace(err)
+		}
+
+		IPAddress := net.ParseIP(params.ServerIPAddress)
+		if IPv4 := IPAddress.To4(); IPv4 != nil {
+			IPAddress = IPv4
+		}
+
+		// When generating a server entry, its Light ports should be kept in sync
+		// with the ports in its signed dial authorization.
+		lightDialAuthorization, err = light.SignTunnelDialAuthorization(
+			ed25519.PrivateKey(signaturePrivateKey),
+			&light.TunnelDialAuthorization{
+				Version:               light.TunnelDialAuthorizationVersion,
+				IPAddress:             IPAddress,
+				VerifyPin:             verifyPin,
+				RootObfuscationSecret: lightRootObfuscationSecretBytes,
+				TLSPort:               uint16(lightTlsSSHPort),
+				QUICPort:              uint16(lightQuicSSHPort),
+			})
+		if err != nil {
+			return nil, nil, nil, nil, nil, errors.Trace(err)
 		}
 	}
 
@@ -1561,6 +1889,9 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 		InproxyMeekPort:                     inproxyMeekPort,
 		InproxyTlsOSSHPort:                  inproxyTlsOSSHPort,
 		InproxyShadowsocksPort:              inproxyShadowsocksPort,
+		LightDialAuthorization:              lightDialAuthorization,
+		LightTlsSSHPort:                     lightTlsSSHPort,
+		LightQuicSSHPort:                    lightQuicSSHPort,
 	}
 
 	if params.ServerEntrySignaturePublicKey != "" {

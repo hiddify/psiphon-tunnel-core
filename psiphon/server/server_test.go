@@ -22,6 +22,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -52,6 +55,7 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/accesscontrol"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/dsl"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	socks "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/goptlib"
@@ -70,7 +74,6 @@ import (
 	pb "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/psiphond"
 	pbr "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/router"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/psinet"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/miekg/dns"
 	proxyproto "github.com/pires/go-proxyproto"
 	"golang.org/x/net/nettest"
@@ -173,15 +176,115 @@ func TestSSH(t *testing.T) {
 		})
 }
 
-func TestPersonalLightProxySSH(t *testing.T) {
+func TestPersonalLightProxyTLSTLSSSH(t *testing.T) {
+
+	for _, testCase := range []struct {
+		name                    string
+		doPersonalPairing       bool
+		trustedProxy            bool
+		prependUnreachableEntry bool
+	}{
+		{"LightOnly", false, false, false},
+		{"InproxyBrokerUnavailable", true, false, false},
+		{"TrustedLightOnly", false, true, false},
+		{"SecondPersonalEntry", false, false, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			runServer(t,
+				&runServerConfig{
+					tunnelProtocol:                            protocol.TUNNEL_PROTOCOL_LIGHT_TLS_TLS_SSH,
+					passthrough:                               true,
+					requireAuthorization:                      true,
+					doTunneledWebRequest:                      true,
+					doLogHostProvider:                         true,
+					doLogProtobuf:                             useProtobufLogging,
+					usePersonalLightProxyTunnel:               true,
+					doPersonalPairing:                         testCase.doPersonalPairing,
+					trustedLightProxy:                         testCase.trustedProxy,
+					prependUnreachablePersonalLightProxyEntry: testCase.prependUnreachableEntry,
+				})
+		})
+	}
+}
+
+func TestPersonalLightProxyTLSQUICSSH(t *testing.T) {
+	if !quic.Enabled() {
+		t.Skip("QUIC is not enabled")
+	}
 	runServer(t,
 		&runServerConfig{
-			tunnelProtocol:              "SSH",
+			tunnelProtocol:              protocol.TUNNEL_PROTOCOL_LIGHT_TLS_QUIC_SSH,
 			requireAuthorization:        true,
 			doTunneledWebRequest:        true,
 			doLogHostProvider:           true,
-			doLogProtobuf:               false,
+			doLogProtobuf:               useProtobufLogging,
 			usePersonalLightProxyTunnel: true,
+		})
+}
+
+func TestPersonalLightProxyQUICTLSSSH(t *testing.T) {
+	if !quic.Enabled() {
+		t.Skip("QUIC is not enabled")
+	}
+	runServer(t,
+		&runServerConfig{
+			tunnelProtocol:              protocol.TUNNEL_PROTOCOL_LIGHT_TLS_TLS_SSH,
+			clientTunnelProtocol:        protocol.TUNNEL_PROTOCOL_LIGHT_QUIC_TLS_SSH,
+			passthrough:                 true,
+			requireAuthorization:        true,
+			doTunneledWebRequest:        true,
+			doLogHostProvider:           true,
+			doLogProtobuf:               useProtobufLogging,
+			usePersonalLightProxyTunnel: true,
+		})
+}
+
+func TestPersonalLightProxyQUICQUICSSH(t *testing.T) {
+	if !quic.Enabled() {
+		t.Skip("QUIC is not enabled")
+	}
+	runServer(t,
+		&runServerConfig{
+			tunnelProtocol:              protocol.TUNNEL_PROTOCOL_LIGHT_TLS_QUIC_SSH,
+			clientTunnelProtocol:        protocol.TUNNEL_PROTOCOL_LIGHT_QUIC_QUIC_SSH,
+			requireAuthorization:        true,
+			doTunneledWebRequest:        true,
+			doLogHostProvider:           true,
+			doLogProtobuf:               useProtobufLogging,
+			usePersonalLightProxyTunnel: true,
+		})
+}
+
+func TestCommonLightProxyTunnel(t *testing.T) {
+	for _, tunnelProtocol := range protocol.LightTunnelProtocols {
+		t.Run(tunnelProtocol, func(t *testing.T) {
+			if (protocol.TunnelProtocolUsesLightQUICIngress(tunnelProtocol) ||
+				protocol.TunnelProtocolUsesLightQUICEgress(tunnelProtocol)) && !quic.Enabled() {
+
+				t.Skip("QUIC is not enabled")
+			}
+			runServer(t, &runServerConfig{
+				tunnelProtocol:            tunnelProtocol,
+				passthrough:               protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol),
+				requireAuthorization:      true,
+				doTunneledWebRequest:      true,
+				doLogHostProvider:         true,
+				doLogProtobuf:             useProtobufLogging,
+				useCommonLightProxyTunnel: true,
+			})
+		})
+	}
+}
+
+func TestLightProxyFallback(t *testing.T) {
+	runServer(t,
+		&runServerConfig{
+			tunnelProtocol:        "OSSH",
+			requireAuthorization:  true,
+			doTunneledWebRequest:  true,
+			doLogHostProvider:     true,
+			doLogProtobuf:         useProtobufLogging,
+			useLightProxyFallback: true,
 		})
 }
 
@@ -255,11 +358,13 @@ func TestTLSOSSH(t *testing.T) {
 		&runServerConfig{
 			tunnelProtocol:       "TLS-OSSH",
 			passthrough:          true,
+			forceFragmenting:     true,
 			requireAuthorization: true,
 			doTunneledWebRequest: true,
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -267,6 +372,7 @@ func TestShadowsocks(t *testing.T) {
 	runServer(t,
 		&runServerConfig{
 			tunnelProtocol:       "SHADOWSOCKS-OSSH",
+			forceFragmenting:     true,
 			requireAuthorization: true,
 			doTunneledWebRequest: true,
 			doTunneledNTPRequest: true,
@@ -306,14 +412,16 @@ func TestFragmentedUnfrontedMeek(t *testing.T) {
 func TestUnfrontedMeekHTTPS(t *testing.T) {
 	runServer(t,
 		&runServerConfig{
-			tunnelProtocol:       "UNFRONTED-MEEK-HTTPS-OSSH",
-			tlsProfile:           protocol.TLS_PROFILE_RANDOMIZED,
-			requireAuthorization: true,
-			doTunneledWebRequest: true,
-			doTunneledNTPRequest: true,
-			doDanglingTCPConn:    true,
-			doLogHostProvider:    true,
-			doLogProtobuf:        useProtobufLogging,
+			tunnelProtocol:           "UNFRONTED-MEEK-HTTPS-OSSH",
+			tlsProfile:               protocol.TLS_PROFILE_RANDOMIZED,
+			requireAuthorization:     true,
+			doTunneledWebRequest:     true,
+			doTunneledNTPRequest:     true,
+			doDanglingTCPConn:        true,
+			doLogHostProvider:        true,
+			doLogProtobuf:            useProtobufLogging,
+			useECDSACerts:            true,
+			doNetworkOutageReconnect: true,
 		})
 }
 
@@ -343,6 +451,7 @@ func TestUnfrontedMeekHTTPSTLS13(t *testing.T) {
 			doDanglingTCPConn:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -357,6 +466,23 @@ func TestUnfrontedMeekSessionTicket(t *testing.T) {
 			doDanglingTCPConn:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
+		})
+}
+
+func TestUnfrontedMeekSessionTicketDemux(t *testing.T) {
+	runServer(t,
+		&runServerConfig{
+			tunnelProtocol:       "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+			passthrough:          true,
+			tlsProfile:           protocol.TLS_PROFILE_CHROME_58,
+			requireAuthorization: true,
+			doTunneledWebRequest: true,
+			doTunneledNTPRequest: true,
+			doDanglingTCPConn:    true,
+			doLogHostProvider:    true,
+			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -387,6 +513,7 @@ func TestTLSOSSHOverUnfrontedMeekHTTPSDemux(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -402,6 +529,7 @@ func TestTLSOSSHOverUnfrontedMeekSessionTicketDemux(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -417,6 +545,7 @@ func TestQUICOSSH(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -433,6 +562,7 @@ func TestLimitedQUICOSSH(t *testing.T) {
 			limitQUICVersions:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -521,18 +651,30 @@ func TestInproxyPersonalPairing(t *testing.T) {
 	if !inproxy.Enabled() {
 		t.Skip("inproxy is not enabled")
 	}
-	runServer(t,
-		&runServerConfig{
-			tunnelProtocol:       "INPROXY-WEBRTC-OSSH",
-			requireAuthorization: true,
-			doTunneledWebRequest: true,
-			doTunneledNTPRequest: true,
-			doDanglingTCPConn:    true,
-			doLogHostProvider:    true,
-			doTargetBrokerSpecs:  true,
-			doPersonalPairing:    true,
-			doLogProtobuf:        useProtobufLogging,
+
+	for _, testCase := range []struct {
+		name                        string
+		usePersonalLightProxyTunnel bool
+	}{
+		{"InproxyOnly", false},
+		{"LightConfigured", true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			runServer(t,
+				&runServerConfig{
+					tunnelProtocol:              "INPROXY-WEBRTC-OSSH",
+					requireAuthorization:        true,
+					doTunneledWebRequest:        true,
+					doTunneledNTPRequest:        true,
+					doDanglingTCPConn:           true,
+					doLogHostProvider:           true,
+					doTargetBrokerSpecs:         true,
+					doPersonalPairing:           true,
+					doLogProtobuf:               useProtobufLogging,
+					usePersonalLightProxyTunnel: testCase.usePersonalLightProxyTunnel,
+				})
 		})
+	}
 }
 
 func TestInproxyOSSHMediaStreams(t *testing.T) {
@@ -696,6 +838,44 @@ func TestLivenessTest(t *testing.T) {
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
 		})
+}
+
+func TestHandshakeExtendsInactivityTimeout(t *testing.T) {
+	serverConn, peerConn := net.Pipe()
+	defer serverConn.Close()
+	defer peerConn.Close()
+
+	const initialTimeout = 100 * time.Millisecond
+	activityConn, err := common.NewActivityMonitoredConn(
+		serverConn, initialTimeout, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	support := &SupportServices{
+		Config:          &Config{},
+		TrafficRulesSet: &TrafficRulesSet{},
+		TacticsServer:   &tactics.Server{},
+	}
+	support.ServerTacticsParametersCache = NewServerTacticsParametersCache(support)
+	client := &sshClient{
+		sshServer:    &sshServer{support: support},
+		activityConn: activityConn,
+	}
+
+	_, err = client.setHandshakeState(handshakeState{completed: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(2 * initialTimeout)
+	go peerConn.Write([]byte{1})
+
+	var buffer [1]byte
+	_, err = activityConn.Read(buffer[:])
+	if err != nil {
+		t.Fatalf("read after initial timeout failed: %v", err)
+	}
 }
 
 func TestPruneServerEntries(t *testing.T) {
@@ -895,7 +1075,14 @@ type runServerConfig struct {
 	doProxyProtocolHeader        bool
 	doReplaceProxyProtocolHeader bool
 	usePersonalLightProxyTunnel  bool
+	useCommonLightProxyTunnel    bool
+	trustedLightProxy            bool
+	useLightProxyFallback        bool
 	testDSLAccessToken           bool
+	useECDSACerts                bool
+	doNetworkOutageReconnect     bool
+
+	prependUnreachablePersonalLightProxyEntry bool
 }
 
 var (
@@ -904,9 +1091,11 @@ var (
 	testNetworkType                      = "WIFI"
 	testCustomHostNameRegex              = `[a-z0-9]{5,10}\.example\.org`
 	testClientVersion                    = 1
-	testClientPlatform                   = "Android_10_com.test.app"
-	testRequiredClientFeature            = "required-client-feature"
+	testExpectedClientPlatform           = "Android_10_com.test.app" + strings.Repeat("x", 1000) + "*"
+	testClientPlatform                   = "Android_10_com.test.app" + strings.Repeat("x", 1000) + "é"
+	testRequiredClientFeature            = strings.Repeat("r", 1025)
 	testClientFeatures                   = []string{"feature 1", "feature 2", testRequiredClientFeature}
+	testExpectedClientFeatures           = []string{"feature 1", "feature 2", strings.Repeat("r", 1023) + "*"}
 	testDeviceRegion                     = "US"
 	testServerRegion                     = "US"
 	testDeviceLocation                   = "gzzzz"
@@ -949,6 +1138,44 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		serverEntrySignaturePrivateKey, err := protocol.NewServerEntrySignatureKeyPair()
 	if err != nil {
 		t.Fatalf("error generating server entry signature key pair: %s", err)
+	}
+
+	useLightProxyTunnel := runConfig.usePersonalLightProxyTunnel || runConfig.useCommonLightProxyTunnel
+	var lightProxyPrivateKey inproxy.SessionPrivateKey
+	var lightProxyID, lightTrustedProxyPublicKey string
+	var lightTrustedProxyAuthorization []byte
+	if useLightProxyTunnel {
+		lightProxyPrivateKey, err = inproxy.GenerateSessionPrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publicKey, err := lightProxyPrivateKey.GetPublicKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		curvePublicKey, err := publicKey.ToCurve25519()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lightProxyID = inproxy.ID(curvePublicKey).String()
+		if runConfig.trustedLightProxy {
+			issuerPublicKey, issuerPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lightTrustedProxyPublicKey = base64.StdEncoding.EncodeToString(issuerPublicKey)
+			lightTrustedProxyAuthorization, err = light.SignTunnelTrustedProxyAuthorization(
+				issuerPrivateKey,
+				&light.TunnelTrustedProxyAuthorization{
+					Version:        light.TunnelTrustedProxyAuthorizationVersion,
+					ProxyPublicKey: publicKey[:],
+					NotBeforeUnix:  time.Now().Add(-time.Hour).Unix(),
+					NotAfterUnix:   time.Now().Add(time.Hour).Unix(),
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
 	// generate inproxy configuration
@@ -1062,6 +1289,7 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		doInproxy
 
 	doServerTactics := doClientTactics ||
+		useLightProxyTunnel ||
 		runConfig.applyPrefix ||
 		runConfig.forceFragmenting ||
 		runConfig.doBurstMonitor ||
@@ -1232,6 +1460,7 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	json.Unmarshal(serverConfigJSON, &serverConfig)
 
 	serverConfig["HostID"] = testHostID
+	serverConfig["LightTrustedProxyAuthorizationPublicKey"] = lightTrustedProxyPublicKey
 
 	// The test GeoIP databases map all IPs to a single, non-"None" country
 	// and ASN.
@@ -1271,6 +1500,9 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	serverConfig["LogFilename"] = filepath.Join(testDataDirName, "psiphond.log")
 	serverConfig["LogLevel"] = "debug"
 
+	// Only SIGUSR2 should collect/reset load metrics in this test.
+	serverConfig["LoadMonitorPeriodSeconds"] = 0
+
 	serverConfig["AccessControlVerificationKeyRing"] = accessControlVerificationKeyRing
 
 	// Set this parameter so at least the semaphore functions are called.
@@ -1288,13 +1520,15 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 
 	serverConfig["RunPacketManipulator"] = runConfig.doPacketManipulation
 
-	if protocol.TunnelProtocolUsesQUIC(runConfig.tunnelProtocol) &&
+	if protocol.TunnelProtocolUsesQUICOSSH(runConfig.tunnelProtocol) &&
 		!runConfig.limitQUICVersions &&
 		quic.GQUICEnabled() {
 
 		// Enable legacy QUIC version support.
 		serverConfig["EnableGQUIC"] = true
 	}
+
+	serverConfig["UseECDSAWebServerCertificates"] = runConfig.useECDSACerts
 
 	if runConfig.doLogHostProvider {
 		serverConfig["HostProvider"] = "example-host-provider"
@@ -1346,6 +1580,19 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		serverConfig["DSLRelayCACertificatesFilename"] = dslTestConfig.relayCACertificatesFilename
 		serverConfig["DSLRelayHostCertificateFilename"] = dslTestConfig.relayHostCertificateFilename
 		serverConfig["DSLRelayHostKeyFilename"] = dslTestConfig.relayHostKeyFilename
+	} else if runConfig.doHotReload {
+		tlsConfig, err := testutils.NewTestDSLTLSConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		caFilename, certificateFilename, keyFilename, err := tlsConfig.WriteRelayFiles(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverConfig["DSLRelayServiceAddress"] = "127.0.0.1:1"
+		serverConfig["DSLRelayCACertificatesFilename"] = caFilename
+		serverConfig["DSLRelayHostCertificateFilename"] = certificateFilename
+		serverConfig["DSLRelayHostKeyFilename"] = keyFilename
 	}
 
 	var proxyProtocolHeaderMACKey []byte
@@ -1377,7 +1624,9 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	// log components.
 
 	expectedServerLoadProtocolLogs := len(tunnelProtocolPorts)
-	if runConfig.clientTunnelProtocol != "" {
+	if protocol.TunnelProtocolUsesLight(runConfig.tunnelProtocol) {
+		expectedServerLoadProtocolLogs += 1 // One listener produces two protocol logs.
+	} else if runConfig.clientTunnelProtocol != "" {
 		expectedServerLoadProtocolLogs += 1 // Demux case
 	}
 	if runConfig.denyTrafficRules || runConfig.omitAuthorization {
@@ -1386,8 +1635,27 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	resetReassembleServerLoadLogs(expectedServerLoadProtocolLogs)
 
 	serverTunnelLog := make(chan map[string]interface{}, 1)
+	reconnectedServerTunnelLog := make(chan map[string]interface{}, 1)
+	reconnectedUniqueUserLog := make(chan struct{}, 1)
+	var networkOutageStarted atomic.Bool
+	var tacticsRequestLogCount atomic.Int32
 	uniqueUserLog := make(chan map[string]interface{}, 1)
 	asnDestBytesLog := make(chan map[string]interface{}, 1)
+	reloadFilenames := []string{trafficRulesFilename, oslConfigFilename, psinetFilename}
+	if doServerTactics {
+		reloadFilenames = append(reloadFilenames, tacticsConfigFilename)
+	}
+	reloadFilenames = append(reloadFilenames,
+		blocklistFilename, geoIPCityDatabaseFilename, geoIPISPDatabaseFilename)
+	var relayFilenames []string
+	if doDSL || runConfig.doHotReload {
+		for _, name := range []string{
+			"DSLRelayCACertificatesFilename", "DSLRelayHostCertificateFilename", "DSLRelayHostKeyFilename"} {
+			relayFilenames = append(relayFilenames, serverConfig[name].(string))
+		}
+		reloadFilenames = append(reloadFilenames, relayFilenames...)
+	}
+	configReloadLog := make(chan map[string]interface{}, len(reloadFilenames))
 
 	// Max 3 discovery logs:
 	// 1. server startup
@@ -1422,7 +1690,16 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		}
 
 		switch logFields["event_name"].(string) {
+		case "config_reload":
+			select {
+			case configReloadLog <- logFields:
+			default:
+			}
 		case "unique_user":
+			if networkOutageStarted.Load() {
+				sendNotificationReceived(reconnectedUniqueUserLog)
+				break
+			}
 			select {
 			case uniqueUserLog <- logFields:
 			default:
@@ -1433,9 +1710,26 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			default:
 			}
 		case "server_tunnel":
+			if runConfig.doNetworkOutageReconnect {
+				// Deliver the log for the tunnel established after the
+				// network outage separately, so that the existing checks
+				// apply to the first tunnel.
+				isFirst, _ := logFields["is_first_tunnel_in_session"].(bool)
+				if !isFirst {
+					select {
+					case reconnectedServerTunnelLog <- logFields:
+					default:
+					}
+					break
+				}
+			}
 			select {
 			case serverTunnelLog <- logFields:
 			default:
+			}
+		case "tactics":
+			if isTacticsRequest, _ := logFields["is_tactics_request"].(bool); isTacticsRequest {
+				tacticsRequestLogCount.Add(1)
 			}
 		case "server_load":
 			select {
@@ -1673,11 +1967,89 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 				runConfig.doProxyProtocolHeader)
 		}
 
-		p, _ := os.FindProcess(os.Getpid())
-		p.Signal(syscall.SIGUSR1)
+		expectedReloadNames := map[string]string{
+			trafficRulesFilename:      "traffic-rules-config",
+			oslConfigFilename:         "osl-config",
+			psinetFilename:            "psinet-database",
+			tacticsConfigFilename:     "tactics-config",
+			blocklistFilename:         "blocklist",
+			geoIPCityDatabaseFilename: "geoip2-city-database",
+			geoIPISPDatabaseFilename:  "geoip2-isp-database",
+			relayFilenames[0]:         "dsl-ca-certificates",
+			relayFilenames[1]:         "dsl-host-certificate",
+			relayFilenames[2]:         "dsl-host-key",
+		}
 
-		// TODO: monitor logs for more robust wait-until-reloaded
-		time.Sleep(1 * time.Second)
+		reload := func(changed []string, tlsError bool) {
+			t.Helper()
+			expectedHashes := make(map[string]string)
+			for _, filename := range reloadFilenames {
+				content, err := os.ReadFile(filename)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expectedHashes[filename] = fmt.Sprintf("%x", sha256.Sum256(content))
+			}
+			p, err := os.FindProcess(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.Signal(syscall.SIGUSR1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			for range reloadFilenames {
+				select {
+				case fields := <-configReloadLog:
+					filename, _ := fields["file_path"].(string)
+					hash, ok := expectedHashes[filename]
+					if !ok || fields["name"] != expectedReloadNames[filename] ||
+						fields["hash_sha256"] != hash || fields["reloaded"] != slices.Contains(changed, filename) {
+						t.Fatalf("unexpected config_reload: %+v", fields)
+					}
+					reloadErrors, ok := fields["errors"].([]interface{})
+					if !ok {
+						t.Fatalf("missing config_reload.errors: %+v", fields)
+					}
+					if tlsError && slices.Contains(relayFilenames, filename) {
+						if len(reloadErrors) != 1 || !strings.Contains(fmt.Sprint(reloadErrors[0]), "AppendCertsFromPEM failed") {
+							t.Fatalf("missing TLS reload error: %+v", fields)
+						}
+					} else if len(reloadErrors) != 0 {
+						t.Fatalf("unexpected config_reload.errors: %+v", fields)
+					}
+					delete(expectedHashes, filename)
+				case <-timer.C:
+					t.Fatalf("missing config_reload events: %v", expectedHashes)
+				}
+			}
+		}
+		changed := []string{trafficRulesFilename, oslConfigFilename, psinetFilename}
+		if doServerTactics {
+			changed = append(changed, tacticsConfigFilename)
+		}
+		reload(changed, false)
+		reload(nil, false)
+
+		caFilename := relayFilenames[0]
+		caContent, err := os.ReadFile(caFilename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = os.WriteFile(caFilename, []byte("invalid CA certificate"), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reload(nil, true)
+		reload(nil, true)
+		err = os.WriteFile(caFilename, caContent, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reload(relayFilenames, false)
+		reload(nil, false)
 
 		// After reloading psinet, the new sponsorID/expectedHomepageURL
 		// should be active, as tested in the client "Homepage" notice
@@ -1700,19 +2072,62 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 
 	var lightProxyEntry []byte
 	const lightProxyEntryTracker = 0x0102030405060708
-	var tunnelPersonalLightProxyID string
+	expectLightProxyEntryTracker := int64(lightProxyEntryTracker)
 	if runConfig.usePersonalLightProxyTunnel {
-		lightProxyCtx, lightProxyCancel :=
-			context.WithTimeout(context.Background(), 30*time.Second)
-		defer lightProxyCancel()
-
+		expectLightProxyEntryTracker = psiphon.LightProxyEntryTrackerPersonalPairing
+	}
+	var tunnelLightProxyID string
+	if useLightProxyTunnel {
 		var stopLightProxy func()
-		lightProxyEntry, tunnelPersonalLightProxyID, stopLightProxy, err =
-			startLightProxy(lightProxyCtx, psiphonServerAddress)
+		lightProxyEntry, tunnelLightProxyID, stopLightProxy, err =
+			startLightProxy(
+				t.TempDir(),
+				psiphonServerAddress,
+				serverEntrySignaturePublicKey,
+				clientTunnelProtocol,
+				runConfig.usePersonalLightProxyTunnel,
+				lightProxyPrivateKey,
+				lightTrustedProxyAuthorization)
 		if err != nil {
 			t.Fatalf("error starting light proxy: %s", err)
 		}
 		defer stopLightProxy()
+		if tunnelLightProxyID != lightProxyID {
+			t.Fatal("entry proxy ID does not match report signing key")
+		}
+	}
+
+	if runConfig.useLightProxyFallback {
+		// The fallback entry is configured but never dialed; only the
+		// connected request metrics are exercised.
+		proxyConfig, entry, err := light.Generate(
+			prng.HexString(8),
+			nil,
+			[]light.ProxyAddress{
+				{IPAddress: "127.0.0.1", Port: 443, Protocol: light.LIGHT_PROTOCOL_TLS},
+			},
+			"example.org",
+			"",
+			0.5,
+			protocol.TLS_PROFILE_CHROME_133,
+			0.5,
+			0,
+			0,
+			0,
+			0,
+			time.Hour,
+			nil,
+			nil,
+			nil,
+			nil,
+			psiphonServerAddress,
+			"",
+			"")
+		if err != nil {
+			t.Fatalf("error generating light proxy entry: %s", err)
+		}
+		lightProxyEntry = entry
+		lightProxyID = proxyConfig.ProxyID
 	}
 
 	// reset client datastore
@@ -1811,18 +2226,90 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		clientConfig.TargetServerEntry = string(encodedServerEntry)
 	}
 
-	if runConfig.usePersonalLightProxyTunnel {
-		clientConfig.EnablePersonalLightProxyTunnels = true
-		clientConfig.LightProxyEntry = lightProxyEntry
-		clientConfig.LightProxyEntryTracker = lightProxyEntryTracker
+	if runConfig.useLightProxyFallback {
+		clientConfig.EnableLightProxyFallback = true
+		clientConfig.FallbackLightProxyEntry = lightProxyEntry
+		clientConfig.FallbackLightProxyEntryTracker = lightProxyEntryTracker
+	}
 
-		allowAllServerEntrySources := true
-		clientConfig.UpstreamProxyAllowAllServerEntrySources =
-			&allowAllServerEntrySources
+	var lightIngressQUICVersion, lightEgressQUICVersion string
+	if useLightProxyTunnel {
+		if runConfig.usePersonalLightProxyTunnel {
+			clientConfig.EnablePersonalLightProxyTunnels = true
+			if runConfig.prependUnreachablePersonalLightProxyEntry {
+				// Round robin must reach the second entry.
+				clientConfig.PersonalLightProxyEntries = append(
+					clientConfig.PersonalLightProxyEntries,
+					generateUnreachablePersonalLightProxyEntry(t, psiphonServerAddress))
+			}
+			clientConfig.PersonalLightProxyEntries = append(
+				clientConfig.PersonalLightProxyEntries, lightProxyEntry)
+		}
+		one, zero := 1.0, 0.0
+		padding := 64
+		clientConfig.LightTunnelIngressLimitTLSProfiles = []string{protocol.TLS_PROFILE_CHROME_133}
+		clientConfig.LightTunnelEgressLimitTLSProfiles = []string{protocol.TLS_PROFILE_CHROME_133}
+		clientConfig.LightTunnelIngressSelectRandomizedTLSProfileProbability = &zero
+		clientConfig.LightTunnelEgressSelectRandomizedTLSProfileProbability = &zero
+		quicVersions := []string{
+			protocol.QUIC_VERSION_V1,
+			protocol.QUIC_VERSION_RANDOMIZED_V1,
+			protocol.QUIC_VERSION_OBFUSCATED_V1,
+		}
+		if protocol.TunnelProtocolUsesLightQUICIngress(clientTunnelProtocol) {
+			lightIngressQUICVersion = quicVersions[prng.Intn(len(quicVersions))]
+			clientConfig.LightTunnelIngressLimitQUICVersions = []string{lightIngressQUICVersion}
+			t.Logf("Light ingress QUIC version: %s", lightIngressQUICVersion)
+
+			// Exercise the Light ingress QUIC metrics.
+			clientConfig.QUICDisablePathMTUDiscoveryProbability = &one
+			clientConfig.ObfuscatedQUICNonceTransformSpecs = transforms.Specs{
+				"TEST": {{"", ""}},
+			}
+			clientConfig.ObfuscatedQUICNonceTransformScopedSpecNames = transforms.ScopedSpecNames{
+				"": {"TEST"},
+			}
+			clientConfig.ObfuscatedQUICNonceTransformProbability = &one
+		}
+		if protocol.TunnelProtocolUsesLightQUICEgress(clientTunnelProtocol) {
+			lightEgressQUICVersion = quicVersions[prng.Intn(len(quicVersions))]
+			clientConfig.LightTunnelEgressLimitQUICVersions = []string{lightEgressQUICVersion}
+			t.Logf("Light egress QUIC version: %s", lightEgressQUICVersion)
+		}
+		clientConfig.LightTunnelIngressCustomHostNameRegexes = []string{`light-ingress\.example\.org`}
+		clientConfig.LightTunnelEgressCustomHostNameRegexes = []string{`light-egress\.example\.org`}
+		clientConfig.LightTunnelIngressCustomHostNameProbability = &one
+		clientConfig.LightTunnelEgressCustomHostNameProbability = &one
+		clientConfig.LightTunnelTLSFragmentClientHelloProbability = &one
+		clientConfig.LightTunnelTLSPaddingProbability = &one
+		clientConfig.LightTunnelMinTLSPadding = &padding
+		clientConfig.LightTunnelMaxTLSPadding = &padding
 	}
 
 	// Exercise the WaitForNetworkConnectivity wired-up code path.
 	clientConfig.NetworkConnectivityChecker = &networkConnectivityChecker{}
+
+	// minOutageDuration is shorter than the default TacticsWaitPeriod, so
+	// the network is restored before TacticsWaitPeriod would elapse. If the
+	// client were to make a tactics request after the network is restored,
+	// it would wait for that request before establishing a tunnel, and the
+	// request would be logged.
+	minOutageDuration := 2 * time.Second
+	var outageNetworkState *testOutageNetworkState
+	var reconnectDuration time.Duration
+
+	if runConfig.doNetworkOutageReconnect {
+		if !doClientTactics {
+			t.Fatalf("invalid test run configuration")
+		}
+
+		outageNetworkState = &testOutageNetworkState{
+			networkID:         networkID,
+			minOutageDuration: minOutageDuration,
+		}
+		clientConfig.NetworkConnectivityChecker = outageNetworkState
+		clientConfig.NetworkIDGetter = outageNetworkState
+	}
 
 	if runConfig.inspectFlows || runConfig.lengthStructureCheck {
 		trueVal := true
@@ -1929,6 +2416,13 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		if err != nil {
 			t.Fatalf("WriteFile failed: %s", err)
 		}
+	} else if runConfig.doPersonalPairing {
+		personalCompartmentID, err := inproxy.MakeID()
+		if err != nil {
+			t.Fatalf("inproxy.MakeID failed: %s", err)
+		}
+		clientConfig.InproxyClientPersonalCompartmentID =
+			personalCompartmentID.String()
 	}
 
 	if runConfig.doRestrictInproxy {
@@ -2074,6 +2568,12 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	}
 	defer psiphon.CloseDataStore()
 
+	if runConfig.useCommonLightProxyTunnel {
+		if err := psiphon.StoreCommonLightTunnelProxyEntry(lightProxyEntry, lightProxyEntryTracker); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Test unique user counting cases.
 	var expectUniqueUser bool
 	switch lastConnectedUpdateCount % 3 {
@@ -2127,6 +2627,7 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	inproxyActivity := make(chan struct{}, 1)
 	tunnelsEstablished := make(chan struct{}, 1)
 	homepageReceived := make(chan struct{}, 1)
+	var clientRegionReceived atomic.Bool
 	slokSeeded := make(chan struct{}, 1)
 	numPruneNotices := 0
 	pruneServerEntriesNoticesEmitted := make(chan struct{}, 1)
@@ -2163,6 +2664,9 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 				if count >= numTunnels {
 					sendNotificationReceived(tunnelsEstablished)
 				}
+
+			case "ClientRegion":
+				clientRegionReceived.Store(true)
 
 			case "Homepage":
 				homepageURL := payload["url"].(string)
@@ -2299,6 +2803,17 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		}
 		waitOnNotification(t, tunnelsEstablished, timeoutSignal, "tunnel established timeout exceeded")
 		waitOnNotification(t, homepageReceived, timeoutSignal, "homepage received timeout exceeded")
+		if protocol.TunnelProtocolUsesLight(clientTunnelProtocol) && !doInproxy {
+			p := clientConfig.GetParameters().Get()
+			tacticsTag := p.Tag()
+			p.Close()
+			if (tacticsTag != "") != runConfig.trustedLightProxy {
+				t.Fatal("unexpected Light handshake tactics update")
+			}
+			if clientRegionReceived.Load() != runConfig.trustedLightProxy {
+				t.Fatal("unexpected Light client region notice")
+			}
+		}
 		if doDSL {
 			waitOnNotification(t, tunneledDSLFetched, timeoutSignal, "tunneled DSL timeout exceeded")
 		}
@@ -2540,7 +3055,6 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	if !expectTrafficFailure {
 
 		waitOnNotification(t, slokSeeded, timeoutSignal, "SLOK seeded timeout exceeded")
-
 		expected := expectedNumSLOKs
 		if doDSL {
 			expected += len(dslTestConfig.clientSLOKs)
@@ -2605,6 +3119,65 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 
 	p.Signal(syscall.SIGUSR2)
 	time.Sleep(1 * time.Second)
+
+	// Test: when the network goes down and the tunnel is reestablished after
+	// the network is restored, the client uses its stored tactics and makes
+	// no tactics request, and the time spent with no network is excluded
+	// from establishment_duration.
+	//
+	// While the network is down, the client's network ID is "UNKNOWN", for
+	// which there are no stored tactics. There are stored tactics for the
+	// network ID that is reported once the network is restored.
+
+	expectedTacticsRequestLogCount := tacticsRequestLogCount.Load()
+
+	if runConfig.doNetworkOutageReconnect {
+
+		if expectedTacticsRequestLogCount == 0 {
+			t.Fatalf("missing initial tactics request log")
+		}
+
+		select {
+		case <-tunnelsEstablished:
+		default:
+		}
+
+		// establishment_duration is reported in the connected request,
+		// which has no client notice. Clear last_connected so that the
+		// server logs unique_user for the reconnected tunnel's connected
+		// request, and wait for that log before stopping the client.
+		err := psiphon.SetKeyValue("lastConnected", "")
+		if err != nil {
+			t.Fatalf("SetKeyValue failed: %s", err)
+		}
+		networkOutageStarted.Store(true)
+
+		outageNetworkState.goDown()
+		controller.NetworkChanged()
+
+		reconnectTimeoutSignal := make(chan struct{})
+		reconnectTimer := time.AfterFunc(
+			30*time.Second, func() { close(reconnectTimeoutSignal) })
+		defer reconnectTimer.Stop()
+
+		waitOnNotification(
+			t, tunnelsEstablished, reconnectTimeoutSignal,
+			"reconnect tunnel established timeout exceeded")
+
+		restoredTime, ok := outageNetworkState.getRestoredTime()
+		if !ok {
+			t.Fatalf("tunnel established during network outage")
+		}
+
+		// reconnectDuration is the time from when the network was restored
+		// until the tunnel was observed as established, which is at least
+		// the time the client spent establishing with network connectivity.
+		reconnectDuration = time.Since(restoredTime)
+
+		waitOnNotification(
+			t, reconnectedUniqueUserLog, reconnectTimeoutSignal,
+			"reconnect connected request timeout exceeded")
+	}
 
 	// Shutdown to ensure logs/notices are flushed
 
@@ -2692,13 +3265,63 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			expectAddedProxyProtocolHeader,
 			expectReplacedProxyProtocolHeader,
 			inproxyTestConfig,
-			tunnelPersonalLightProxyID,
+			lightProxyID,
+			expectLightProxyEntryTracker,
+			lightIngressQUICVersion,
+			lightEgressQUICVersion,
 			logFields)
 		if err != nil {
 			t.Fatalf("invalid server tunnel log fields: %s", err)
 		}
 	default:
 		t.Fatalf("missing server tunnel log")
+	}
+
+	if runConfig.doNetworkOutageReconnect {
+
+		select {
+		case logFields := <-reconnectedServerTunnelLog:
+			// establishment_duration is logged as a string in JSON logs and
+			// as a number in protobuf logs.
+			var establishmentDuration float64
+			switch v := logFields["establishment_duration"].(type) {
+			case float64:
+				establishmentDuration = v
+			case string:
+				var err error
+				establishmentDuration, err = strconv.ParseFloat(v, 64)
+				if err != nil {
+					t.Fatalf("invalid reconnected establishment_duration: %v", v)
+				}
+			default:
+				t.Fatalf("missing reconnected establishment_duration")
+			}
+			// With the network outage excluded, establishment_duration is
+			// no more than reconnectDuration, apart from the brief time
+			// before the client starts waiting for network connectivity.
+			// Without excluding the outage, establishment_duration also
+			// includes the outage, which is at least minOutageDuration. The
+			// allowance is between these, and the check doesn't depend on
+			// how long the tunnel takes to establish.
+			allowance := minOutageDuration / 2
+			limit := float64((reconnectDuration + allowance) / time.Millisecond)
+			if establishmentDuration > limit {
+				// Not fatal, so that the tactics request count check below
+				// also runs.
+				t.Errorf(
+					"unexpected reconnected establishment_duration: %v, limit %v",
+					establishmentDuration, limit)
+			}
+		default:
+			t.Fatalf("missing reconnected server tunnel log")
+		}
+
+		count := tacticsRequestLogCount.Load()
+		if count != expectedTacticsRequestLogCount {
+			t.Fatalf(
+				"unexpected tactics request count: %d, expected %d",
+				count, expectedTacticsRequestLogCount)
+		}
 	}
 
 	if expectUniqueUser {
@@ -2746,6 +3369,28 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		if logFields["server_entry_tag"] == nil ||
 			fmt.Sprintf("%s", logFields["server_entry_tag"]) == "" {
 			t.Fatalf("missing server_entry_tag")
+		}
+		if doInproxy {
+			for _, name := range []string{
+				"inproxy_matcher_pass_count",
+				"inproxy_matcher_no_match_pass_count",
+				"inproxy_matcher_pass_duration_sum_us",
+				"inproxy_matcher_pass_duration_max_us",
+				"inproxy_matcher_offers_visited",
+				"inproxy_matcher_offers_without_eligible_queue",
+				"inproxy_matcher_announcements_examined",
+			} {
+				value, ok := logFields[name].(float64)
+				if !ok || value < 0 {
+					t.Fatalf("invalid server_load.%s: %v", name, logFields[name])
+				}
+			}
+			if logFields["inproxy_matcher_no_match_pass_count"].(float64) >=
+				logFields["inproxy_matcher_pass_count"].(float64) ||
+				logFields["inproxy_matcher_offers_visited"].(float64) == 0 ||
+				logFields["inproxy_matcher_announcements_examined"].(float64) == 0 {
+				t.Fatalf("missing successful matcher work in server_load")
+			}
 		}
 		if expectDomainPortForward {
 			dnsCount := int(logFields["dns_count"].(map[string]any)["ALL"].(float64))
@@ -2809,6 +3454,20 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			select {
 			case logFields := <-logChannel:
 
+				if logChannel == inproxyProxyAnswerLog {
+					// Successful handlers log no_awaiting_client even for proxy-reported
+					// answer errors. A handler error overrides the proxy answer error.
+					answerError, _ := logFields["answer_error"].(string)
+					handlerOK := logFields["error"] == nil ||
+						(answerError != "" &&
+							logFields["error"] == fmt.Sprintf("proxy answer error: %s", answerError))
+					if handlerOK {
+						if _, ok := logFields["no_awaiting_client"].(bool); !ok {
+							t.Errorf("missing inproxy_broker.no_awaiting_client")
+						}
+					}
+				}
+
 				// Check that broker receives the correct fronting provider ID.
 				//
 				// TODO: check more fields
@@ -2818,6 +3477,22 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 					fronting_provider_id, ok := logFields["fronting_provider_id"].(string)
 					if !ok || fronting_provider_id != inproxyTestConfig.brokerFrontingProviderID {
 						t.Errorf("unexpected inproxy_broker.fronting_provider_id")
+					}
+				}
+
+				// Client and proxy broker requests report the
+				// broker client that sent them: whether it
+				// replayed dial parameters, and its creation
+				// ordinal in the broker client manager. The
+				// server's proxy quality report is not sent by
+				// a managed broker client.
+				if logChannel == inproxyProxyAnnounceLog ||
+					logChannel == inproxyClientOfferLog {
+					if _, ok := logFields["inproxy_broker_is_replay"].(bool); !ok {
+						t.Errorf("missing inproxy_broker.inproxy_broker_is_replay")
+					}
+					if logFields["inproxy_broker_candidate_number"] == nil {
+						t.Errorf("missing inproxy_broker.inproxy_broker_candidate_number")
 					}
 				}
 			default:
@@ -2933,10 +3608,10 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		steeringIPCacheField := controllerStruct.FieldByName("steeringIPCache")
 		steeringIPCacheField = reflect.NewAt(
 			steeringIPCacheField.Type(), unsafe.Pointer(steeringIPCacheField.UnsafeAddr())).Elem()
-		steeringIPCache := steeringIPCacheField.Interface().(*lrucache.Cache)
+		steeringIPCache := steeringIPCacheField.Interface().(*lrucache.LRUCache[string, string])
 
-		if steeringIPCache.ItemCount() != 1 {
-			t.Fatalf("unexpected steering IP cache size: %d", steeringIPCache.ItemCount())
+		if steeringIPCache.EstimatedSize() != 1 {
+			t.Fatalf("unexpected steering IP cache size: %d", steeringIPCache.EstimatedSize())
 		}
 
 		key := fmt.Sprintf(
@@ -2950,12 +3625,15 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			t.Fatalf("no entry for steering IP cache key: %s", key)
 		}
 
-		if entry.(string) != testSteeringIP {
+		if entry != testSteeringIP {
 			t.Fatalf("unexpected cached steering IP: %v", entry)
 		}
 	}
 
-	err = checkExpectedDiscoveredServer(clientConfig, discoveryServers)
+	expectDiscovery := !protocol.TunnelProtocolUsesLight(clientTunnelProtocol) ||
+		runConfig.trustedLightProxy
+	err = checkExpectedDiscoveredServer(
+		clientConfig, discoveryServers, expectDiscovery)
 	if err != nil {
 		t.Fatalf("error checking client discovered server: %v", err)
 	}
@@ -2987,6 +3665,61 @@ func (c *networkConnectivityChecker) HasNetworkConnectivity() int {
 	return 1
 }
 
+// testOutageNetworkState is a network connectivity checker and network ID
+// getter that simulates a network outage. After goDown is called, the
+// network is down: HasNetworkConnectivity reports no connectivity and
+// GetNetworkID returns "UNKNOWN". The network is restored by the first
+// HasNetworkConnectivity call made after minOutageDuration has elapsed, so
+// the outage ends when the client checks, without a sleep in the test.
+type testOutageNetworkState struct {
+	networkID         string
+	minOutageDuration time.Duration
+
+	mutex        sync.Mutex
+	down         bool
+	downTime     time.Time
+	restoredTime time.Time
+}
+
+func (s *testOutageNetworkState) goDown() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.down = true
+	s.downTime = time.Now()
+	s.restoredTime = time.Time{}
+}
+
+// getRestoredTime returns the time the network was restored after goDown,
+// and false when the network is still down.
+func (s *testOutageNetworkState) getRestoredTime() (time.Time, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.restoredTime, !s.down && !s.restoredTime.IsZero()
+}
+
+func (s *testOutageNetworkState) HasNetworkConnectivity() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if !s.down {
+		return 1
+	}
+	if time.Since(s.downTime) < s.minOutageDuration {
+		return 0
+	}
+	s.down = false
+	s.restoredTime = time.Now()
+	return 1
+}
+
+func (s *testOutageNetworkState) GetNetworkID() string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.down {
+		return "UNKNOWN"
+	}
+	return s.networkID
+}
+
 func protoToLogFields(msg proto.Message, logFields map[string]interface{}, runConfig *runServerConfig) {
 	r := msg.ProtoReflect()
 	md := r.Descriptor()
@@ -3007,7 +3740,7 @@ func protoToLogFields(msg proto.Message, logFields map[string]interface{}, runCo
 		}
 
 		// Never skip these fields, even if unset
-		if slices.Contains([]string{"last_connected"}, fd.TextName()) {
+		if slices.Contains([]string{"last_connected", "errors"}, fd.TextName()) {
 			return false
 		}
 
@@ -3200,7 +3933,10 @@ func checkExpectedServerTunnelLogFields(
 	expectAddedProxyProtocolHeader bool,
 	expectReplacedProxyProtocolHeader bool,
 	inproxyTestConfig *inproxyTestConfig,
-	expectTunnelPersonalLightProxyID string,
+	expectLightProxyID string,
+	expectLightProxyEntryTracker int64,
+	expectLightIngressQUICVersion string,
+	expectLightEgressQUICVersion string,
 	fields map[string]interface{}) error {
 
 	// Limitations:
@@ -3250,7 +3986,6 @@ func checkExpectedServerTunnelLogFields(
 		// The test run ensures that logServerLoad is invoked while the client
 		// is connected, so the following must be logged.
 		"peak_concurrent_proximate_accepted_clients",
-		"peak_concurrent_proximate_established_clients",
 	} {
 		if fields[name] == nil || fmt.Sprintf("%s", fields[name]) == "" {
 			return fmt.Errorf("missing expected field '%s'", name)
@@ -3278,15 +4013,15 @@ func checkExpectedServerTunnelLogFields(
 		return fmt.Errorf("unexpected client_version '%s'", fields["client_version"])
 	}
 
-	if fields["client_platform"].(string) != testClientPlatform {
+	if fields["client_platform"].(string) != testExpectedClientPlatform {
 		return fmt.Errorf("unexpected client_platform '%s'", fields["client_platform"])
 	}
 
 	clientFeatures := fields["client_features"].([]interface{})
-	if len(clientFeatures) != len(testClientFeatures) {
+	if len(clientFeatures) != len(testExpectedClientFeatures) {
 		return fmt.Errorf("unexpected client_features '%s'", fields["client_features"])
 	}
-	for i, feature := range testClientFeatures {
+	for i, feature := range testExpectedClientFeatures {
 		if clientFeatures[i].(string) != feature {
 			return fmt.Errorf("unexpected client_features '%s'", fields["client_features"])
 		}
@@ -3301,8 +4036,8 @@ func checkExpectedServerTunnelLogFields(
 			return fmt.Errorf("unexpected client_events '%s'", fields["client_events"])
 		}
 	}
-	if fields["light_proxy_client_events"] != nil {
-		return fmt.Errorf("unexpected field 'light_proxy_client_events'")
+	if fields["light_fallback_proxy_client_events"] != nil {
+		return fmt.Errorf("unexpected field 'light_fallback_proxy_client_events'")
 	}
 
 	clientTunnelProtocol := runConfig.tunnelProtocol
@@ -3338,17 +4073,145 @@ func checkExpectedServerTunnelLogFields(
 			int(fields["server_entry_count"].(float64)))
 	}
 
-	if runConfig.usePersonalLightProxyTunnel {
-		if fields["tunnel_personal_light_proxy_id"] == nil {
-			return fmt.Errorf("missing expected field 'tunnel_personal_light_proxy_id'")
+	if runConfig.useLightProxyFallback {
+		expected := map[string]interface{}{
+			"light_fallback_proxy_id":            expectLightProxyID,
+			"light_fallback_proxy_entry_tracker": float64(expectLightProxyEntryTracker),
+			"light_fallback_proxy_dial_IPv4":     float64(0),
+			"light_fallback_proxy_dial_failed":   float64(0),
+			"light_fallback_proxy_dial_canceled": float64(0),
 		}
-		if fields["tunnel_personal_light_proxy_id"].(string) != expectTunnelPersonalLightProxyID {
-			return fmt.Errorf(
-				"unexpected tunnel_personal_light_proxy_id '%s'",
-				fields["tunnel_personal_light_proxy_id"])
+		for name, want := range expected {
+			if fields[name] != want {
+				return fmt.Errorf("%s: got %v, expected %v", name, fields[name], want)
+			}
 		}
-	} else if fields["tunnel_personal_light_proxy_id"] != nil {
-		return fmt.Errorf("unexpected field 'tunnel_personal_light_proxy_id'")
+		if _, ok := fields["light_fallback_proxy_dial_IPv6"]; ok {
+			return fmt.Errorf("unexpected field 'light_fallback_proxy_dial_IPv6'")
+		}
+	} else if _, ok := fields["light_fallback_proxy_id"]; ok {
+		return fmt.Errorf("unexpected field 'light_fallback_proxy_id'")
+	}
+
+	if (runConfig.usePersonalLightProxyTunnel || runConfig.useCommonLightProxyTunnel) &&
+		protocol.TunnelProtocolUsesLight(clientTunnelProtocol) {
+
+		expected := map[string]interface{}{
+			"light_proxy_id":                      expectLightProxyID,
+			"light_proxy_entry_tracker":           float64(expectLightProxyEntryTracker),
+			"light_proxy_platform":                "Windows",
+			"light_proxy_version":                 float64(testClientVersion),
+			"light_proxy_is_trusted":              runConfig.trustedLightProxy,
+			"light_matched_personal_compartments": runConfig.usePersonalLightProxyTunnel,
+			"light_sni":                           "light-ingress.example.org",
+			"light_proxy_sni":                     "light-ingress.example.org",
+			"light_egress_sni":                    "light-egress.example.org",
+		}
+		booleanFields := []string{"light_dial_is_IPv6"}
+		var durationFields, absentFields []string
+		var resumeField, proxyResumeField string
+		if protocol.TunnelProtocolUsesLightTLSIngress(clientTunnelProtocol) {
+			expected["light_tls_profile"] = protocol.TLS_PROFILE_CHROME_133
+			expected["light_proxy_tls_profile"] = protocol.TLS_PROFILE_CHROME_133
+			expected["light_tls_fragmented"] = true
+			expected["light_proxy_tls_fragmented"] = true
+			expected["light_tls_padding"] = float64(64)
+			expected["light_proxy_tls_padding"] = float64(64)
+			booleanFields = append(booleanFields, "light_tls_sent_ticket")
+			resumeField, proxyResumeField = "light_tls_did_resume", "light_proxy_tls_did_resume"
+			durationFields = []string{"light_tcp_duration", "light_tls_duration"}
+			absentFields = []string{
+				"light_quic_version", "light_proxy_quic_version", "light_quic_duration",
+				"light_quic_disable_client_path_mtu_discovery", "light_seed_transform",
+			}
+		} else {
+			expected["light_quic_version"] = expectLightIngressQUICVersion
+			expected["light_proxy_quic_version"] = expectLightIngressQUICVersion
+			booleanFields = append(booleanFields, "light_quic_sent_ticket")
+			resumeField, proxyResumeField = "light_quic_did_resume", "light_proxy_quic_did_resume"
+			durationFields = []string{"light_quic_duration"}
+			absentFields = []string{
+				"light_tls_profile", "light_proxy_tls_profile", "light_tcp_duration",
+				"light_tls_duration", "light_tls_fragmented", "light_tls_padding",
+			}
+			expected["light_quic_disable_client_path_mtu_discovery"] = true
+			if protocol.QUICVersionIsObfuscated(expectLightIngressQUICVersion) {
+				expected["light_seed_transform"] = "TEST"
+			} else {
+				absentFields = append(absentFields, "light_seed_transform")
+			}
+		}
+		booleanFields = append(booleanFields, resumeField, proxyResumeField)
+		if fields[resumeField] != fields[proxyResumeField] {
+			return fmt.Errorf("client/proxy Light resumption metrics disagree")
+		}
+		if protocol.TunnelProtocolUsesLightTLSEgress(clientTunnelProtocol) {
+			expected["light_egress_tls_profile"] = protocol.TLS_PROFILE_CHROME_133
+			expected["light_proxy_egress_tls_profile"] = protocol.TLS_PROFILE_CHROME_133
+			expected["light_egress_tls_sni"] = "light-egress.example.org"
+			expected["light_egress_tls_fragmented"] = false
+			if padding, ok := fields["light_egress_tls_padding"].(float64); !ok || padding < 0 {
+				return fmt.Errorf("missing or invalid light_egress_tls_padding")
+			}
+			booleanFields = append(booleanFields, "light_egress_tls_did_resume")
+			absentFields = append(absentFields,
+				"light_egress_quic_version", "light_proxy_egress_quic_version",
+				"light_egress_quic_sni", "light_egress_quic_did_resume")
+		} else {
+			expected["light_egress_quic_version"] = expectLightEgressQUICVersion
+			expected["light_proxy_egress_quic_version"] = expectLightEgressQUICVersion
+			expected["light_egress_quic_sni"] = "light-egress.example.org"
+			booleanFields = append(booleanFields, "light_egress_quic_did_resume")
+			absentFields = append(absentFields,
+				"light_egress_tls_profile", "light_proxy_egress_tls_profile",
+				"light_egress_tls_sni", "light_egress_tls_did_resume")
+		}
+		// The proxy's GeoIP is from its 127.0.0.1 peer address, and the
+		// client's is from the ::1 address the proxy reports; see
+		// startLightProxy.
+		expected["light_proxy_region"] = testGeoIPCountry
+		expected["light_proxy_asn"] = testGeoIPASN
+		expected["client_region"] = testGeoIPIPv6LoopbackCountry
+		expected["client_asn"] = testGeoIPIPv6LoopbackASN
+		for _, suffix := range []string{"region", "city", "isp", "asn", "aso"} {
+			_, ok := fields["light_proxy_"+suffix].(string)
+			if !ok {
+				return fmt.Errorf("missing Light proxy GeoIP field %s", suffix)
+			}
+		}
+		if runConfig.trustedLightProxy {
+			absentFields = append(absentFields, "is_untrusted_client_geoip")
+		} else {
+			expected["is_untrusted_client_geoip"] = true
+		}
+		for name, want := range expected {
+			if fields[name] != want {
+				return fmt.Errorf("%s: got %v, expected %v", name, fields[name], want)
+			}
+		}
+		for _, name := range booleanFields {
+			if _, ok := fields[name].(bool); !ok {
+				return fmt.Errorf("missing or invalid boolean %s", name)
+			}
+		}
+		for _, name := range durationFields {
+			if value, ok := fields[name].(float64); !ok || value < 0 {
+				return fmt.Errorf("missing or invalid duration %s", name)
+			}
+		}
+		if port, ok := fields["light_dial_port_number"].(float64); !ok || port <= 0 || port > 65535 {
+			return fmt.Errorf("missing or invalid light_dial_port_number")
+		}
+		absentFields = append(absentFields,
+			"light_fallback_proxy_id",
+			"light_fallback_proxy_entry_tracker",
+			"light_fallback_proxy_dial_IPv4", "light_fallback_proxy_dial_IPv6",
+			"light_fallback_proxy_dial_failed", "light_fallback_proxy_dial_canceled")
+		for _, name := range absentFields {
+			if _, ok := fields[name]; ok {
+				return fmt.Errorf("unexpected Light field %s", name)
+			}
+		}
 	}
 
 	// With interruptions, timeouts, and retries in some tests, there may be
@@ -3363,9 +4226,15 @@ func checkExpectedServerTunnelLogFields(
 			fields["peak_concurrent_proximate_accepted_clients"])
 	}
 
-	peakConcurrentProximateEstablishedClients :=
-		int(fields["peak_concurrent_proximate_established_clients"].(float64))
-	if peakConcurrentProximateEstablishedClients != 0 {
+	// Light omits the peak same-region established-client count when the
+	// original client IP reported by the proxy is untrusted.
+	peakConcurrentProximateEstablishedClients, present :=
+		fields["peak_concurrent_proximate_established_clients"]
+	if protocol.TunnelProtocolUsesLight(clientTunnelProtocol) && !runConfig.trustedLightProxy {
+		if present {
+			return fmt.Errorf("unexpected field 'peak_concurrent_proximate_established_clients'")
+		}
+	} else if peakConcurrentProximateEstablishedClients != float64(0) {
 		return fmt.Errorf(
 			"unexpected peak_concurrent_proximate_established_clients '%v'",
 			fields["peak_concurrent_proximate_established_clients"])
@@ -3578,6 +4447,14 @@ func checkExpectedServerTunnelLogFields(
 			!strings.HasPrefix(tlsVersion, protocol.TLS_VERSION_13) {
 			return fmt.Errorf("unexpected tls_version '%s'", fields["tls_version"])
 		}
+
+		// The server must retain its RSA certificate and resume TLS 1.2
+		// obfuscated session tickets.
+		if runConfig.useECDSACerts &&
+			protocol.TunnelProtocolUsesObfuscatedSessionTickets(clientTunnelProtocol) &&
+			fmt.Sprintf("%v", fields["tls_did_resume"]) != "true" {
+			return fmt.Errorf("unexpected tls_did_resume '%v'", fields["tls_did_resume"])
+		}
 	}
 
 	if protocol.TunnelProtocolUsesTLSOSSH(clientTunnelProtocol) {
@@ -3597,7 +4474,7 @@ func checkExpectedServerTunnelLogFields(
 		}
 	}
 
-	if protocol.TunnelProtocolUsesQUIC(clientTunnelProtocol) {
+	if protocol.TunnelProtocolUsesQUICOSSH(clientTunnelProtocol) {
 
 		for _, name := range []string{
 			"quic_version",
@@ -3663,6 +4540,7 @@ func checkExpectedServerTunnelLogFields(
 
 			"inproxy_broker_is_replay",
 			"inproxy_broker_is_reuse",
+			"inproxy_broker_candidate_number",
 			"inproxy_broker_transport",
 			"inproxy_broker_fronting_provider_id",
 			"inproxy_broker_dial_address",
@@ -3674,12 +4552,54 @@ func checkExpectedServerTunnelLogFields(
 			"inproxy_webrtc_decoy_messages_sent",
 			"inproxy_webrtc_decoy_messages_received",
 
+			"inproxy_dial_broker_client_acquire_duration",
 			"inproxy_dial_webrtc_ice_gathering_duration",
 			"inproxy_dial_broker_offer_duration",
 			"inproxy_dial_webrtc_connection_duration",
 		} {
 			if fields[name] == nil || fmt.Sprintf("%s", fields[name]) == "" {
 				return fmt.Errorf("missing expected field '%s'", name)
+			}
+		}
+
+		// The winning tunnel's broker client has established its transport
+		// and session, so both are always reported, including when the
+		// broker client is reused and they were measured in an earlier dial;
+		// in the DSL test cases the DSL fetch creates the broker client
+		// before the tunnel dial. When the broker client is not reused, this
+		// dial's offer established both, so together they cannot exceed the
+		// offer duration; TestInproxyUnfrontedMeekHTTPS, which has no DSL
+		// fetch, covers that case.
+		isReuse, ok := fields["inproxy_broker_is_reuse"].(bool)
+		if !ok {
+			return fmt.Errorf("unexpected inproxy_broker_is_reuse '%v'", fields["inproxy_broker_is_reuse"])
+		}
+		establishmentDuration := 0.0
+		for _, name := range []string{
+			"inproxy_broker_transport_dial_duration",
+			"inproxy_broker_session_handshake_duration",
+		} {
+			duration, err := strconv.ParseFloat(fmt.Sprintf("%v", fields[name]), 64)
+			if fields[name] == nil || err != nil {
+				return fmt.Errorf("missing expected field '%s'", name)
+			}
+			establishmentDuration += duration
+		}
+		if !isReuse {
+			offerDuration, err := strconv.ParseFloat(
+				fmt.Sprintf("%v", fields["inproxy_dial_broker_offer_duration"]), 64)
+			if err != nil || establishmentDuration > offerDuration {
+				return fmt.Errorf("broker client establishment %v exceeds offer duration '%v'",
+					establishmentDuration, fields["inproxy_dial_broker_offer_duration"])
+			}
+		}
+
+		for _, name := range []string{
+			"inproxy_proxy_inproxy_broker_is_replay",
+			"inproxy_proxy_inproxy_broker_candidate_number",
+		} {
+			if _, ok := fields[name]; ok {
+				return fmt.Errorf("unexpected tunnel metric %s", name)
 			}
 		}
 
@@ -3719,15 +4639,15 @@ func checkExpectedServerTunnelLogFields(
 			return fmt.Errorf("unexpected inproxy_proxy_client_version '%s'", fields["inproxy_proxy_client_version"])
 		}
 
-		if fields["inproxy_proxy_client_platform"].(string) != testClientPlatform {
+		if fields["inproxy_proxy_client_platform"].(string) != testExpectedClientPlatform {
 			return fmt.Errorf("unexpected inproxy_proxy_client_platform '%s'", fields["inproxy_proxy_client_platform"])
 		}
 
 		clientFeatures := fields["inproxy_proxy_client_features"].([]interface{})
-		if len(clientFeatures) != len(testClientFeatures) {
+		if len(clientFeatures) != len(testExpectedClientFeatures) {
 			return fmt.Errorf("unexpected inproxy_proxy_client_features '%s'", fields["inproxy_proxy_client_features"])
 		}
-		for i, feature := range testClientFeatures {
+		for i, feature := range testExpectedClientFeatures {
 			if clientFeatures[i].(string) != feature {
 				return fmt.Errorf("unexpected inproxy_proxy_client_features '%s'", fields["inproxy_proxy_client_features"])
 			}
@@ -4105,7 +5025,8 @@ func checkExpectedDSLPendingPrioritizeDial(
 
 func checkExpectedDiscoveredServer(
 	clientConfig *psiphon.Config,
-	discoveryServers []*psinet.DiscoveryServer) error {
+	discoveryServers []*psinet.DiscoveryServer,
+	expectDiscovery bool) error {
 
 	discoveredServers := make(map[string]*protocol.ServerEntry)
 	ctx := context.Background()
@@ -4145,8 +5066,10 @@ func checkExpectedDiscoveredServer(
 			}
 		}
 	}
-	if !foundOne {
-		return errors.TraceNew("expected client to discover at least one server")
+	if foundOne != expectDiscovery {
+		return errors.Tracef(
+			"unexpected server discovery: found %t, expected %t",
+			foundOne, expectDiscovery)
 	}
 
 	return nil
@@ -4842,7 +5765,6 @@ func paveTrafficRulesFile(
             "MeekRateLimiterHistorySize" : 10,
             "MeekRateLimiterThresholdSeconds" : 1,
             "MeekRateLimiterGarbageCollectionTriggerCount" : 1,
-            "MeekRateLimiterReapHistoryFrequencySeconds" : 1,
             "MeekRateLimiterRegions" : []
         },
         "FilteredRules" : [
@@ -5272,7 +6194,7 @@ func generateInproxyTestConfig(
 	brokerFrontingHostName := values.GetHostName()
 
 	brokerServerCertificate, brokerServerPrivateKey, brokerVerifyPin, err :=
-		common.GenerateWebServerCertificate(brokerFrontingHostName)
+		common.GenerateWebServerCertificate(brokerFrontingHostName, false)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -5686,8 +6608,8 @@ func storePruneServerEntriesTest(
 		SponsorId:            "0000000000000000",
 		PropagationChannelId: "0000000000000000",
 
-		// DataRootDirectory must to be set to avoid a migration in the current
-		// working directory.
+		// DataRootDirectory must be set to avoid creating data files in the
+		// current working directory.
 		DataRootDirectory: testDataDirName,
 	}
 	err := clientConfig.Commit(false)
@@ -5746,6 +6668,7 @@ func storePruneServerEntriesTest(
 			func(serverEntry *protocol.ServerEntry, _ bool, _ string) (string, bool) {
 				return runConfig.tunnelProtocol, true
 			},
+			nil,
 			serverEntry,
 			nil,
 			nil,
@@ -5780,8 +6703,8 @@ func checkPruneServerEntriesTest(
 		SponsorId:            "0",
 		PropagationChannelId: "0",
 
-		// DataRootDirectory must to be set to avoid a migration in the current
-		// working directory.
+		// DataRootDirectory must be set to avoid creating data files in the
+		// current working directory.
 		DataRootDirectory: testDataDirName,
 	}
 	err := clientConfig.Commit(false)
@@ -6133,8 +7056,9 @@ func newDiscoveryServers(ipAddresses []string) ([]*psinet.DiscoveryServer, error
 	for i, ipAddress := range ipAddresses {
 
 		encodedServer, err := protocol.EncodeServerEntry(&protocol.ServerEntry{
-			IpAddress: ipAddress,
-			Tag:       prng.HexString(16),
+			IpAddress:        ipAddress,
+			Tag:              prng.HexString(16),
+			SshObfuscatedKey: prng.HexString(32),
 		})
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -6243,14 +7167,18 @@ func configureDSLTestServerEntries(
 }
 
 func startLightProxy(
-	ctx context.Context,
-	allowedDestination string) ([]byte, string, func(), error) {
+	dataRootDirectory string,
+	allowedDestination string,
+	tunnelDialAuthorizationPublicKey string,
+	tunnelProtocol string,
+	personalPairing bool,
+	proxyPrivateKey inproxy.SessionPrivateKey,
+	trustedProxyAuthorization []byte) ([]byte, string, func(), error) {
 
 	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", nil, errors.Trace(err)
 	}
-	proxyAddress := proxyListener.Addr().String()
 	proxyPort := proxyListener.Addr().(*net.TCPAddr).Port
 
 	err = proxyListener.Close()
@@ -6258,13 +7186,31 @@ func startLightProxy(
 		return nil, "", nil, errors.Trace(err)
 	}
 
-	proxyIPv6Address := net.JoinHostPort("::1", strconv.Itoa(proxyPort))
+	ingressProtocol := light.LIGHT_PROTOCOL_TLS
+	if protocol.TunnelProtocolUsesLightQUICIngress(tunnelProtocol) {
+		ingressProtocol = light.LIGHT_PROTOCOL_QUIC
+	}
 
+	proxyID, err := light.GetTunnelProxyID(proxyPrivateKey)
+	if err != nil {
+		return nil, "", nil, errors.Trace(err)
+	}
+	personalCompartmentID := ""
+	if personalPairing {
+		personalCompartmentID = base64.RawStdEncoding.EncodeToString(prng.Bytes(32))
+	}
 	proxyConfig, proxyEntry, err := light.Generate(
 		prng.HexString(8),
-		[]string{proxyAddress, proxyIPv6Address},
-		proxyAddress,
-		proxyIPv6Address,
+		nil,
+		// The client reaches the proxy only at ::1, while the proxy reaches
+		// the server from 127.0.0.1. The test GeoIP database resolves these
+		// differently, so the server tunnel log checks can tell the client's
+		// GeoIP from the proxy's; see testGeoIPIPv6LoopbackCountry. Dials to
+		// a proxy with both IPv4 and IPv6 addresses are covered by
+		// TestLightProxy in the light package.
+		[]light.ProxyAddress{
+			{IPAddress: "::1", Port: proxyPort, Protocol: ingressProtocol},
+		},
 		"example.org",
 		"",
 		0.5,
@@ -6274,63 +7220,150 @@ func startLightProxy(
 		0,
 		0,
 		0,
-		0,
+		time.Hour,
 		[]string{allowedDestination},
 		nil,
 		nil,
 		nil,
-		allowedDestination)
+		allowedDestination,
+		personalCompartmentID,
+		proxyID)
 	if err != nil {
 		return nil, "", nil, errors.Trace(err)
 	}
 
-	proxyConfig.AllowBogons = true
-
-	receiver := &lightProxyEventReceiver{
-		listening: make(chan struct{}),
+	maxClients := 10
+	config := &psiphon.Config{
+		DataRootDirectory:                    dataRootDirectory,
+		PropagationChannelId:                 "0000000000000000",
+		SponsorId:                            "0000000000000000",
+		ClientPlatform:                       "Windows",
+		ClientVersion:                        strconv.Itoa(testClientVersion),
+		DisableTunnels:                       true,
+		DisableTactics:                       true,
+		DisableRemoteServerListFetcher:       true,
+		DisableDSLFetcher:                    true,
+		EnableRunningLightProxy:              true,
+		ProxyMaxCommonClients:                &maxClients,
+		ProxySessionPrivateKey:               proxyPrivateKey.String(),
+		ProxyPersonalCompartmentID:           proxyConfig.PersonalCompartmentID,
+		LightProxyTrustedProxyAuthorization:  base64.StdEncoding.EncodeToString(trustedProxyAuthorization),
+		LightProxyDialAddresses:              proxyConfig.DialAddresses,
+		LightProxyListenAddresses:            proxyConfig.ListenAddresses,
+		LightProxyObfuscationKey:             proxyConfig.ObfuscationKey,
+		LightProxyTLSCertificate:             string(proxyConfig.TLSCertificate),
+		LightProxyTLSPrivateKey:              string(proxyConfig.TLSPrivateKey),
+		LightProxyPassthroughAddress:         proxyConfig.PassthroughAddress,
+		LightProxyDialAuthorizationPublicKey: tunnelDialAuthorizationPublicKey,
+		LightProxyAllowBogons:                true,
 	}
-	proxy, err := light.NewProxy(
-		proxyConfig,
-		func(string) common.GeoIPData { return common.GeoIPData{} },
-		receiver)
+	if config.ProxyPersonalCompartmentID != "" {
+		config.ProxyMaxPersonalClients = &maxClients
+	}
+	if err := config.Commit(false); err != nil {
+		return nil, "", nil, errors.Trace(err)
+	}
+	controller, err := psiphon.NewController(config)
 	if err != nil {
 		return nil, "", nil, errors.Trace(err)
 	}
+	controllerProxyID, err := controller.GetLightProxyID()
+	if err != nil {
+		return nil, "", nil, errors.Trace(err)
+	}
+	if controllerProxyID != proxyID {
+		return nil, "", nil, errors.TraceNew("Controller proxy ID does not match entry")
+	}
 
-	proxyCtx, stopProxy := context.WithCancel(ctx)
+	// StartLightProxy requires Controller.Run; the LightProxyStartReady notice
+	// reports when it may be called.
+	//
+	// Limitation: this Controller runs alongside the client Controller and
+	// shares process-wide state with it, such as the notice writer and the
+	// datastore. It runs with tunnels, tactics and fetchers disabled, and
+	// its distinct client platform lets the server logs for the proxy and
+	// the client be told apart.
+
+	startReady := make(chan struct{}, 1)
+	err = psiphon.SetNoticeWriter(psiphon.NewNoticeReceiver(
+		func(notice []byte) {
+			noticeType, _, err := psiphon.GetNotice(notice)
+			if err == nil && noticeType == "LightProxyStartReady" {
+				select {
+				case startReady <- struct{}{}:
+				default:
+				}
+			}
+		}))
+	if err != nil {
+		return nil, "", nil, errors.Trace(err)
+	}
+	defer psiphon.ResetNoticeWriter()
+
+	runCtx, stopRunning := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
 	go func() {
-		_ = proxy.Run(proxyCtx)
+		defer close(runDone)
+		controller.Run(runCtx)
 	}()
 
-	select {
-	case <-receiver.listening:
-	case <-ctx.Done():
-		stopProxy()
-		return nil, "", nil, errors.Trace(ctx.Err())
+	// Controller.Run stops the Light proxy when it exits.
+	stopProxy := func() {
+		stopRunning()
+		<-runDone
 	}
 
-	return proxyEntry, proxy.ID, stopProxy, nil
+	select {
+	case <-startReady:
+	case <-runDone:
+		stopProxy()
+		return nil, "", nil, errors.TraceNew("unexpected Controller.Run exit")
+	case <-time.After(5 * time.Second):
+		stopProxy()
+		return nil, "", nil, errors.TraceNew("timeout awaiting LightProxyStartReady")
+	}
+
+	if err := controller.StartLightProxy(nil); err != nil {
+		stopProxy()
+		return nil, "", nil, errors.Trace(err)
+	}
+
+	return proxyEntry, proxyID, stopProxy, nil
 }
 
-type lightProxyEventReceiver struct {
-	listening     chan struct{}
-	listeningOnce sync.Once
-}
+// generateUnreachablePersonalLightProxyEntry generates a personal tunnel
+// entry for a TLS proxy that is not running.
+func generateUnreachablePersonalLightProxyEntry(
+	t *testing.T, passthroughAddress string) []byte {
 
-func (r *lightProxyEventReceiver) Listening(string) {
-	r.listeningOnce.Do(func() { close(r.listening) })
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	proxyPrivateKey, err := inproxy.GenerateSessionPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyID, err := light.GetTunnelProxyID(proxyPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, proxyEntry, err := light.Generate(
+		prng.HexString(8),
+		nil,
+		[]light.ProxyAddress{
+			{IPAddress: "127.0.0.1", Port: port, Protocol: light.LIGHT_PROTOCOL_TLS},
+		},
+		"example.org", "", 0.5, protocol.TLS_PROFILE_CHROME_133, 0.5, 0, 0, 0, 0,
+		time.Hour, nil, nil, nil, nil,
+		passthroughAddress,
+		base64.RawStdEncoding.EncodeToString(prng.Bytes(32)),
+		proxyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return proxyEntry
 }
-
-func (r *lightProxyEventReceiver) Paused()                           {}
-func (r *lightProxyEventReceiver) Resumed()                          {}
-func (r *lightProxyEventReceiver) Accepted()                         {}
-func (r *lightProxyEventReceiver) Rejected()                         {}
-func (r *lightProxyEventReceiver) Activity(*light.ActivityStats)     {}
-func (r *lightProxyEventReceiver) Connection(*light.ConnectionStats) {}
-func (r *lightProxyEventReceiver) IrregularConnection(
-	string, common.GeoIPData, string) {
-}
-func (r *lightProxyEventReceiver) DebugLog(string, string)   {}
-func (r *lightProxyEventReceiver) InfoLog(string, string)    {}
-func (r *lightProxyEventReceiver) WarningLog(string, string) {}
-func (r *lightProxyEventReceiver) ErrorLog(string, string)   {}

@@ -545,11 +545,14 @@ type ClientDSLResponse struct {
 	ResponsePayload []byte `cbor:"1,keyasint,omitempty"`
 }
 
-// ProxyQualityKey is the key that proxy quality is indexed on a proxy ID and
-// a proxy ASN. Quality is tracked at a fine-grained level, with the proxy ID
-// representing, typically, an individual device, and the proxy ASN
-// representing the network the device used at the time a quality tunnel was
-// reported.
+// ProxyQualityKey is the key that proxy quality is indexed on, a proxy ID
+// and a proxy ASN.
+//
+// Note: the server reports quality with the proxy ASN it observes for the
+// proxy's connection to the server, and the broker looks up quality with
+// the proxy ASN it observes for the proxy's announcement. A proxy observed
+// in different ASNs by the server and the broker will not be found to have
+// quality. It is not known whether this occurs in practice.
 type ProxyQualityKey [36]byte
 
 // MakeProxyQualityKey creates a ProxyQualityKey using the given proxy ID and
@@ -936,7 +939,8 @@ func (params *TrafficShapingParameters) Validate() error {
 
 // ValidateAndGetLogFields validates the ProxyAnswerRequest and returns
 // common.LogFields for logging. A nil filteredSDP is returned when
-// ProxyAnswerRequest.AnswerError is set.
+// ProxyAnswerRequest.AnswerError is set. SDP filtering metrics and log fields
+// may be returned with an error.
 func (request *ProxyAnswerRequest) ValidateAndGetLogFields(
 	lookupGeoIP LookupGeoIP,
 	baseAPIParameterValidator common.APIParameterValidator,
@@ -944,9 +948,19 @@ func (request *ProxyAnswerRequest) ValidateAndGetLogFields(
 	geoIPData common.GeoIPData,
 	proxyAnnouncementHasPersonalCompartmentIDs bool) ([]byte, *webRTCSDPMetrics, common.LogFields, error) {
 
+	// The proxy's self-reported ICECandidateTypes are used instead of the
+	// candidate types that can be derived from the SDP, since port mapping
+	// types are edited into the SDP in a way that makes them
+	// indistinguishable from host candidate types.
+
+	if !request.ICECandidateTypes.IsValid() {
+		return nil, nil, nil, errors.Tracef(
+			"invalid ICE candidate types: %v", request.ICECandidateTypes)
+	}
+
 	var filteredSDP []byte
 	var sdpMetrics *webRTCSDPMetrics
-	var err error
+	var requestErr error
 
 	if request.AnswerError == "" {
 
@@ -964,12 +978,12 @@ func (request *ProxyAnswerRequest) ValidateAndGetLogFields(
 		// candidates and the broker-observed peer address, geoIPData. The
 		// personal paired proxy is trusted to not misdirect the client to an
 		// arbitrary destination. This exception allows for modes such as
-		// InproxyProxySplitUpstreamInterfaceName.
+		// ProxySplitUpstreamInterfaceName.
 		allowGeoIPMismatchCandidates := proxyAnnouncementHasPersonalCompartmentIDs
 
 		// Proxy answer SDP candidate addresses must match the country and ASN of
 		// the proxy. Don't facilitate connections to arbitrary destinations.
-		filteredSDP, sdpMetrics, err = filterSDPAddresses(
+		filteredSDP, sdpMetrics, requestErr = filterSDPAddresses(
 			[]byte(request.ProxyAnswerSDP.SDP),
 			errorOnNoCandidates,
 			lookupGeoIP,
@@ -977,19 +991,10 @@ func (request *ProxyAnswerRequest) ValidateAndGetLogFields(
 			geoIPData,
 			allowPrivateIPAddressCandidates,
 			filterPrivateIPAddressCandidates)
-		if err != nil {
-			return nil, nil, nil, errors.Trace(err)
-		}
-	}
 
-	// The proxy's self-reported ICECandidateTypes are used instead of the
-	// candidate types that can be derived from the SDP, since port mapping
-	// types are edited into the SDP in a way that makes them
-	// indistinguishable from host candidate types.
-
-	if !request.ICECandidateTypes.IsValid() {
-		return nil, nil, nil, errors.Tracef(
-			"invalid ICE candidate types: %v", request.ICECandidateTypes)
+		// Since errorOnNoCandidates is on, fall through and assemble
+		// logFields using sdpMetrics in order to log more information in
+		// the "no candidates" outcome.
 	}
 
 	logFields := formatter("", geoIPData, common.APIParameters{})
@@ -1012,7 +1017,7 @@ func (request *ProxyAnswerRequest) ValidateAndGetLogFields(
 		}
 	}
 
-	return filteredSDP, sdpMetrics, logFields, nil
+	return filteredSDP, sdpMetrics, logFields, errors.Trace(requestErr)
 }
 
 // ValidateAndGetLogFields validates the ClientRelayedPacketRequest and returns

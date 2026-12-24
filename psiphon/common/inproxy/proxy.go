@@ -68,9 +68,10 @@ type Proxy struct {
 	networkDiscoveryRunOnce   bool
 	networkDiscoveryNetworkID string
 
-	nextAnnounceMutex        sync.Mutex
-	nextAnnounceBrokerClient *BrokerClient
-	nextAnnounceNotBefore    time.Time
+	nextAnnounceMutex     sync.Mutex
+	nextAnnounceBrokerKey SessionPublicKey
+	nextAnnounceNetworkID string
+	nextAnnounceNotBefore time.Time
 
 	proxySupervisorTacticsWorker bool
 	proxySupervisorMutex         sync.Mutex
@@ -126,7 +127,9 @@ type ProxyConfig struct {
 	// announce many proxy instances. The BrokerClient should be implemented
 	// using multiplexing over a shared network connection -- for example,
 	// HTTP/2 --  and a shared broker session for optimal performance.
-	GetBrokerClient func() (*BrokerClient, error)
+	// The input ctx bounds acquisition. The caller must invoke release when
+	// the broker client is no longer required.
+	GetBrokerClient func(context.Context) (brokerClient *BrokerClient, release func(), err error)
 
 	// GetBaseAPIParameters returns Psiphon API parameters to be sent to and
 	// logged by the broker. Expected parameters include client/proxy
@@ -145,12 +148,24 @@ type ProxyConfig struct {
 	// and the provider can select new parameters per connection as reqired.
 	MakeWebRTCDialCoordinator func() (WebRTCDialCoordinator, error)
 
+	// GetAnnounceDelayParameters returns the current announce delay, max
+	// backoff delay, and delay jitter used to stagger announce requests and
+	// to delay worker launches after failures. A zero value results in the
+	// default value being used instead; when GetAnnounceDelayParameters is
+	// nil, all defaults are used.
+	GetAnnounceDelayParameters func() (
+		announceDelay time.Duration,
+		announceMaxBackoffDelay time.Duration,
+		announceDelayJitter float64)
+
 	// ExcludeInterfaceName specifies the network interface to omit from
 	// proxy WebRTC ICE interface enumeration.
 	ExcludeInterfaceName string
 
 	// HandleTacticsPayload is a callback that receives any tactics payload,
-	// provided by the broker in proxy announcement request responses.
+	// provided by the broker in proxy announcement request responses. It is
+	// called for each response to a request that checked for tactics, with
+	// an empty tacticsPayload when the broker provided none.
 	// HandleTacticsPayload must return true when the tacticsPayload includes
 	// new tactics, indicating that the proxy should reinitialize components
 	// controlled by tactics parameters.
@@ -294,6 +309,14 @@ func (p *Proxy) OverrideAnnouncementLimits(
 			maxPersonalAnnouncements))
 }
 
+// DisallowCommonAnnouncements stops or resumes common announcements. See
+// common.ProxyLimits.DisallowCommonAnnouncements. As with other limit
+// changes, in-flight announcements are not interrupted, and a running proxy
+// applies the change within proxyLimitsCheckPeriod.
+func (p *Proxy) DisallowCommonAnnouncements(disallow bool) {
+	p.proxyLimits.DisallowCommonAnnouncements(disallow)
+}
+
 func newProxyLimitsFromConfig(config *ProxyConfig) (*common.ProxyLimits, error) {
 
 	// All reduced fields are passed through; NewProxyLimits determines
@@ -370,6 +393,7 @@ func (p *Proxy) Run(ctx context.Context) {
 	// for PeakUp/DownstreamBytesPerSecond. This is also a reasonable
 	// frequency for invoking the ActivityUpdater and updating UI widgets.
 
+	lastActivityUpdate := time.Now()
 	proxyWaitGroup.Add(1)
 	go func() {
 		defer proxyWaitGroup.Done()
@@ -386,7 +410,8 @@ func (p *Proxy) Run(ctx context.Context) {
 		for {
 			select {
 			case <-ticker.C:
-				p.activityUpdate(activityUpdatePeriod)
+				lastActivityUpdate = time.Now()
+				p.activityUpdate(activityUpdatePeriod, true)
 			case <-ctx.Done():
 				break loop
 			}
@@ -395,6 +420,9 @@ func (p *Proxy) Run(ctx context.Context) {
 
 	p.runProxySupervisor(ctx)
 	proxyWaitGroup.Wait()
+
+	// Flush activity after all workers stop; this is not a one-second peak sample.
+	p.activityUpdate(time.Since(lastActivityUpdate), false)
 }
 
 // proxyKindState tracks the announcement state for each kind of proxy client:
@@ -514,7 +542,7 @@ func (p *Proxy) runProxySupervisor(ctx context.Context) {
 	// released slots.
 	//
 	// Limit transitions are soft: in-flight announcements and ongoing
-	// client connections are not interrupted or rethrottled.
+	// client connections are not interrupted.
 	//
 	// A polling approach is used, since it's simpler than signalling on the
 	// above change cases, and limit transitions are already soft.
@@ -683,8 +711,12 @@ func (p *Proxy) runInitialTacticsPrecheck(supervisorCtx context.Context) bool {
 			return false
 		}
 
-		maxCommonAnnouncements, _, _, _, _ := p.proxyLimits.GetCommonLimits()
-		isPersonal := maxCommonAnnouncements <= 0
+		// The broker responds to PreCheckTactics before matching, so this
+		// choice only selects the reported metrics and the backoff state.
+		// It uses max clients, which DisallowCommonAnnouncements does not
+		// change.
+		_, maxCommonClients, _, _, _ := p.proxyLimits.GetCommonLimits()
+		isPersonal := maxCommonClients <= 0
 
 		backOff, err := p.proxyOneClient(
 			supervisorCtx,
@@ -974,10 +1006,10 @@ func (p *Proxy) endBackOffTimer(limits proxyLimitsSnapshot) *time.Timer {
 	return time.NewTimer(delay)
 }
 
-func (p *Proxy) activityUpdate(period time.Duration) {
+func (p *Proxy) activityUpdate(period time.Duration, updatePeak bool) {
 
-	// Concurrency: activityUpdate is called by only the single goroutine
-	// created in Run.
+	// Concurrency: Run calls this serially, with a final call after joining
+	// the activity goroutine and all proxy workers.
 
 	announcing := p.announcing.Load()
 	connectingClients := p.connectingClients.Load()
@@ -985,8 +1017,10 @@ func (p *Proxy) activityUpdate(period time.Duration) {
 	bytesUp := p.bytesUp.Swap(0)
 	bytesDown := p.bytesDown.Swap(0)
 
-	greaterThanSwapInt64(&p.peakBytesUp, bytesUp)
-	greaterThanSwapInt64(&p.peakBytesDown, bytesDown)
+	if updatePeak {
+		greaterThanSwapInt64(&p.peakBytesUp, bytesUp)
+		greaterThanSwapInt64(&p.peakBytesDown, bytesDown)
+	}
 
 	personalRegionActivity := p.snapshotAndResetRegionActivity(
 		&p.personalStatsMutex, p.personalRegionActivity)
@@ -1057,11 +1091,13 @@ func (p *Proxy) snapshotAndResetRegionActivity(
 	result := make(map[string]RegionActivitySnapshot, len(statsMap))
 	regionsToDelete := []string{}
 	for region, stats := range statsMap {
+		// Read counts first so a concurrent disconnect cannot cause an entry
+		// with unreported bytes to be pruned.
 		snapshot := RegionActivitySnapshot{
-			BytesUp:           stats.bytesUp.Swap(0),
-			BytesDown:         stats.bytesDown.Swap(0),
 			ConnectingClients: stats.connectingClients.Load(),
 			ConnectedClients:  stats.connectedClients.Load(),
+			BytesUp:           stats.bytesUp.Swap(0),
+			BytesDown:         stats.bytesDown.Swap(0),
 		}
 		if snapshot.BytesUp > 0 || snapshot.BytesDown > 0 ||
 			snapshot.ConnectingClients > 0 || snapshot.ConnectedClients > 0 {
@@ -1115,23 +1151,22 @@ func (p *Proxy) getLimits(isPersonal bool) (
 	return maxCommonClients, maxPersonalClients, rateLimits
 }
 
-// getAnnounceDelayParameters is a helper that fetches the proxy announcement
-// delay parameters from the current broker client.
+// getAnnounceDelayParameters is a helper that returns the proxy announcement
+// delay parameters from ProxyConfig.GetAnnounceDelayParameters, substituting
+// package defaults for zero values or when no callback is configured.
 //
-// getAnnounceDelayParameters is used to configure a delay when
-// proxyOneClient fails. As having no broker clients is a possible
-// proxyOneClient failure case, GetBrokerClient errors are ignored here and
-// defaults used in that case.
+// getAnnounceDelayParameters is used both to stagger announce requests in
+// proxyOneClient and to configure the supervisor's delay when
+// proxyOneClient fails.
 func (p *Proxy) getAnnounceDelayParameters() (time.Duration, time.Duration, float64) {
-	brokerClient, err := p.config.GetBrokerClient()
-	if err != nil {
-		return proxyAnnounceDelay, proxyAnnounceMaxBackoffDelay, proxyAnnounceDelayJitter
+	var delay, maxBackoffDelay time.Duration
+	var jitter float64
+	if p.config.GetAnnounceDelayParameters != nil {
+		delay, maxBackoffDelay, jitter = p.config.GetAnnounceDelayParameters()
 	}
-	brokerCoordinator := brokerClient.GetBrokerDialCoordinator()
-	return common.ValueOrDefault(brokerCoordinator.AnnounceDelay(), proxyAnnounceDelay),
-		common.ValueOrDefault(brokerCoordinator.AnnounceMaxBackoffDelay(), proxyAnnounceMaxBackoffDelay),
-		common.ValueOrDefault(brokerCoordinator.AnnounceDelayJitter(), proxyAnnounceDelayJitter)
-
+	return common.ValueOrDefault(delay, proxyAnnounceDelay),
+		common.ValueOrDefault(maxBackoffDelay, proxyAnnounceMaxBackoffDelay),
+		common.ValueOrDefault(jitter, proxyAnnounceDelayJitter)
 }
 
 // resetNetworkDiscovery resets the network discovery state, which will force
@@ -1265,10 +1300,11 @@ func (p *Proxy) proxyOneClient(
 	// proxy should be able to send keep alives to extend the port mapping
 	// lifetime.
 
-	brokerClient, err := p.config.GetBrokerClient()
+	brokerClient, releaseBrokerClient, err := p.config.GetBrokerClient(ctx)
 	if err != nil {
 		return backOff, errors.Trace(err)
 	}
+	defer releaseBrokerClient()
 
 	brokerCoordinator := brokerClient.GetBrokerDialCoordinator()
 
@@ -1312,17 +1348,20 @@ func (p *Proxy) proxyOneClient(
 
 	requestDelay := time.Duration(0)
 	announceDelay, _, announceDelayJitter := p.getAnnounceDelayParameters()
+	key, networkID := brokerCoordinator.BrokerPublicKey(), brokerCoordinator.NetworkID()
 	p.nextAnnounceMutex.Lock()
 	nextDelay := prng.JitterDuration(announceDelay, announceDelayJitter)
-	if p.nextAnnounceBrokerClient != brokerClient {
-		// Reset the delay when the broker client changes.
+	if p.nextAnnounceBrokerKey != key || p.nextAnnounceNetworkID != networkID {
+		// Reset the delay when the broker or network changes, so that broker
+		// clients using different fronting providers for the same broker
+		// share one schedule.
 		p.nextAnnounceNotBefore = time.Time{}
-		p.nextAnnounceBrokerClient = brokerClient
+		p.nextAnnounceBrokerKey, p.nextAnnounceNetworkID = key, networkID
 	}
 	if p.nextAnnounceNotBefore.IsZero() {
 		p.nextAnnounceNotBefore = time.Now().Add(nextDelay)
 		// No delay for the very first announce request, so leave
-		// announceRequestDelay set to 0.
+		// requestDelay set to 0.
 	} else {
 		requestDelay = time.Until(p.nextAnnounceNotBefore)
 		if requestDelay < 0 {
@@ -1362,8 +1401,9 @@ func (p *Proxy) proxyOneClient(
 		})
 	if p.logAnnounce(isPersonal) {
 		p.config.Logger.WithTraceFields(common.LogFields{
-			"delay":       requestDelay.String(),
-			"elapsedTime": time.Since(announceStartTime).String(),
+			"brokerClientID": brokerCoordinator.BrokerClientID(),
+			"delay":          requestDelay.String(),
+			"elapsedTime":    time.Since(announceStartTime).String(),
 		}).Info("announcement request")
 	}
 
@@ -1373,7 +1413,9 @@ func (p *Proxy) proxyOneClient(
 		return backOff, errors.Trace(err)
 	}
 
-	if len(announceResponse.TacticsPayload) > 0 {
+	if p.config.HandleTacticsPayload != nil &&
+		(tacticsMode != proxyTacticsModeNone ||
+			len(announceResponse.TacticsPayload) > 0) {
 
 		// The TacticsPayload may include new tactics, or may simply signal,
 		// to the Psiphon client, that its tactics tag remains up-to-date and
@@ -1587,6 +1629,11 @@ func (p *Proxy) proxyOneClient(
 		return backOff, errors.Trace(err)
 	}
 
+	// The broker is no longer needed once the answer is sent. Release now so
+	// an unshared broker client isn't retained, or counted against the broker
+	// client limit, for the lifetime of the relay.
+	releaseBrokerClient()
+
 	// Now that an answer is sent, stop if WebRTC initialization failed.
 
 	if webRTCErr != nil {
@@ -1676,7 +1723,9 @@ func (p *Proxy) proxyOneClient(
 	p.connectingClients.Add(-1)
 	if regionActivity != nil {
 		// Increment connectedClients first, to avoid a premature prune in
-		// snapshotAndResetRegionActivity with all-zero values.
+		// snapshotAndResetRegionActivity with all-zero values. A concurrent
+		// snapshot may briefly count the client as both connecting and
+		// connected; this is accepted to keep updates lock-free.
 		regionActivity.connectedClients.Add(1)
 		regionActivity.connectingClients.Add(-1)
 	}
@@ -1804,7 +1853,8 @@ func (p *Proxy) proxyOneClient(
 	waitGroup.Wait()
 
 	p.config.Logger.WithTraceFields(common.LogFields{
-		"connectionID": announceResponse.ConnectionID,
+		"brokerClientID": brokerCoordinator.BrokerClientID(),
+		"connectionID":   announceResponse.ConnectionID,
 	}).Info("connection closed")
 
 	// Don't apply a back-off delay to the next announcement since this

@@ -31,7 +31,7 @@ import (
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/deviceregion"
-	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/resolver"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
 	"github.com/stretchr/testify/suite"
@@ -156,8 +156,8 @@ func (suite *ConfigTestSuite) Test_LoadConfig_BadJson() {
 
 	// JSON with none of our fields
 	//
-	// DataRootDirectory must to be set to avoid a migration in the current
-	// working directory.
+	// DataRootDirectory must be set to avoid creating data files in the
+	// current working directory.
 	config, err := LoadConfig([]byte(
 		fmt.Sprintf(
 			`{"f1": 11, "f2": "two", "DataRootDirectory" : %s}`,
@@ -263,385 +263,322 @@ func (suite *ConfigTestSuite) Test_LoadConfig_GoodJson() {
 	suite.Nil(err, "JSON with null for optional values should succeed")
 }
 
-func (suite *ConfigTestSuite) Test_LoadConfig_Migrate() {
-	oslFiles := []FileTree{
+func TestConfigProxyReducedLimits(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		configJSON    string
+		expected      [5]any
+		expectedError string
+	}{
 		{
-			Name: "osl-registry",
+			name: "LegacyFields",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxCommonClients": 4,
+				"InproxyReducedLimitUpstreamBytesPerSecond": 100,
+				"InproxyReducedLimitDownstreamBytesPerSecond": 200
+			}`,
+			expected: [5]any{"01:00", "02:00", 4, 100, 200},
 		},
 		{
-			Name: "osl-registry.cached",
+			name: "NewFields",
+			configJSON: `{
+				"ProxyReducedStartTime": "01:00", "ProxyReducedEndTime": "02:00",
+				"ProxyReducedMaxCommonClients": 4,
+				"ProxyReducedUpstreamBytesPerSecond": 100,
+				"ProxyReducedDownstreamBytesPerSecond": 200
+			}`,
+			expected: [5]any{"01:00", "02:00", 4, 100, 200},
 		},
 		{
-			Name: "osl-1",
+			name: "NewFieldsOverrideInvalidLegacyFields",
+			configJSON: `{
+				"InproxyReducedStartTime": "invalid", "InproxyReducedEndTime": "invalid",
+				"InproxyReducedMaxCommonClients": -1,
+				"InproxyReducedLimitUpstreamBytesPerSecond": -1,
+				"InproxyReducedLimitDownstreamBytesPerSecond": -1,
+				"ProxyReducedStartTime": "01:00", "ProxyReducedEndTime": "02:00",
+				"ProxyReducedMaxCommonClients": 4,
+				"ProxyReducedUpstreamBytesPerSecond": 100,
+				"ProxyReducedDownstreamBytesPerSecond": 200
+			}`,
+			expected: [5]any{"01:00", "02:00", 4, 100, 200},
 		},
 		{
-			Name: "osl-1.part",
-		}}
-
-	nonOSLFile := FileTree{
-		Name: "should_not_be_deleted",
-		Children: []FileTree{
-			{
-				Name: "should_not_be_deleted",
-			},
+			name: "OmittedFieldsUseLegacyValues",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "04:00",
+				"InproxyReducedMaxCommonClients": 4,
+				"InproxyReducedLimitUpstreamBytesPerSecond": 100,
+				"InproxyReducedLimitDownstreamBytesPerSecond": 200,
+				"ProxyReducedStartTime": "03:00", "ProxyReducedUpstreamBytesPerSecond": 300
+			}`,
+			expected: [5]any{"03:00", "04:00", 4, 300, 200},
 		},
-	}
-
-	// Test where OSL directory is not deleted after migration because
-	// it contains non-OSL files.
-	LoadConfigMigrateTest(append(oslFiles, nonOSLFile), &nonOSLFile, suite)
-
-	// Test where OSL directory is deleted after migration because it only
-	// contained OSL files.
-	LoadConfigMigrateTest(oslFiles, nil, suite)
-}
-
-// Test when migrating from old config fields results in filesystem changes.
-func LoadConfigMigrateTest(oslDirChildrenPreMigration []FileTree, oslDirChildrenPostMigration *FileTree, suite *ConfigTestSuite) {
-	// This test needs its own temporary directory because a previous test may
-	// have paved the file which signals that migration has already been
-	// completed.
-	testDirectory, err := ioutil.TempDir("", "psiphon-config-migration-test")
-	if err != nil {
-		suite.T().Fatalf("TempDir failed: %s\n", err)
-	}
-
-	defer func() {
-		if common.FileExists(testDirectory) {
-			err := os.RemoveAll(testDirectory)
+		{
+			name: "ExplicitZeroOverridesLegacyValues",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxCommonClients": 4,
+				"InproxyReducedLimitUpstreamBytesPerSecond": 100,
+				"InproxyReducedLimitDownstreamBytesPerSecond": 200,
+				"ProxyReducedMaxCommonClients": 0,
+				"ProxyReducedUpstreamBytesPerSecond": 0,
+				"ProxyReducedDownstreamBytesPerSecond": 0
+			}`,
+			expected: [5]any{"01:00", "02:00", 0, 0, 0},
+		},
+		{
+			name: "ExplicitEmptyValuesClearLegacySchedule",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxCommonClients": 4,
+				"InproxyReducedLimitUpstreamBytesPerSecond": 100,
+				"InproxyReducedLimitDownstreamBytesPerSecond": 200,
+				"ProxyReducedStartTime": "", "ProxyReducedEndTime": "",
+				"ProxyReducedMaxCommonClients": 0,
+				"ProxyReducedUpstreamBytesPerSecond": 0,
+				"ProxyReducedDownstreamBytesPerSecond": 0
+			}`,
+			expected: [5]any{"", "", 0, 0, 0},
+		},
+		{
+			name: "OldestClientLimitAlias",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxClients": 3
+			}`,
+			expected: [5]any{"01:00", "02:00", 3, 0, 0},
+		},
+		{
+			name: "LegacyClientLimitPrecedence",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxClients": 9, "InproxyReducedMaxCommonClients": 4
+			}`,
+			expected: [5]any{"01:00", "02:00", 4, 0, 0},
+		},
+		{
+			name: "NewClientLimitOverridesBothAliases",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxClients": 9, "InproxyReducedMaxCommonClients": 4,
+				"ProxyReducedMaxCommonClients": 0
+			}`,
+			expected: [5]any{"01:00", "02:00", 0, 0, 0},
+		},
+		{
+			name: "NullUsesLegacyValues",
+			configJSON: `{
+				"InproxyReducedStartTime": "01:00", "InproxyReducedEndTime": "02:00",
+				"InproxyReducedMaxCommonClients": 4,
+				"InproxyReducedLimitUpstreamBytesPerSecond": 100,
+				"InproxyReducedLimitDownstreamBytesPerSecond": 200,
+				"ProxyReducedStartTime": null, "ProxyReducedEndTime": null,
+				"ProxyReducedMaxCommonClients": null,
+				"ProxyReducedUpstreamBytesPerSecond": null,
+				"ProxyReducedDownstreamBytesPerSecond": null
+			}`,
+			expected: [5]any{"01:00", "02:00", 4, 100, 200},
+		},
+		{
+			name:          "InvalidStartOverridesValidLegacy",
+			configJSON:    `{"InproxyReducedStartTime":"01:00","InproxyReducedEndTime":"02:00","ProxyReducedStartTime":"invalid"}`,
+			expectedError: "invalid ProxyReducedStartTime",
+		},
+		{
+			name:          "InvalidEnd",
+			configJSON:    `{"ProxyReducedStartTime":"01:00","ProxyReducedEndTime":"invalid"}`,
+			expectedError: "invalid ProxyReducedEndTime",
+		},
+		{
+			name:          "MissingEnd",
+			configJSON:    `{"ProxyReducedStartTime":"01:00"}`,
+			expectedError: "invalid ProxyReducedEndTime",
+		},
+		{
+			name:          "EqualStartAndEnd",
+			configJSON:    `{"ProxyReducedStartTime":"01:00","ProxyReducedEndTime":"01:00"}`,
+			expectedError: "invalid ProxyReducedStartTime/ProxyReducedEndTime",
+		},
+		{
+			name:          "ClientLimitExceedsBase",
+			configJSON:    `{"ProxyReducedStartTime":"01:00","ProxyReducedEndTime":"02:00","ProxyReducedMaxCommonClients":11}`,
+			expectedError: "invalid ProxyReducedMaxCommonClients",
+		},
+		{
+			name:          "NegativeClientLimit",
+			configJSON:    `{"ProxyReducedMaxCommonClients":-1}`,
+			expectedError: "invalid ProxyReducedMaxCommonClients",
+		},
+		{
+			name:          "NegativeUpstreamRate",
+			configJSON:    `{"ProxyReducedUpstreamBytesPerSecond":-1}`,
+			expectedError: "invalid ProxyReducedUpstreamBytesPerSecond",
+		},
+		{
+			name:          "NegativeDownstreamRate",
+			configJSON:    `{"ProxyReducedDownstreamBytesPerSecond":-1}`,
+			expectedError: "invalid ProxyReducedDownstreamBytesPerSecond",
+		},
+		{
+			name:          "InvalidLegacyValueStillRejected",
+			configJSON:    `{"InproxyReducedMaxCommonClients":-1}`,
+			expectedError: "invalid ProxyReducedMaxCommonClients",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			config, err := LoadConfig([]byte(testCase.configJSON))
 			if err != nil {
-				suite.T().Fatalf("Failed to remove test directory %s: %s", testDirectory, err.Error())
+				t.Fatal(err)
 			}
-		}
-	}()
+			config.DataRootDirectory = t.TempDir()
+			config.PropagationChannelId = "ABCDEFGH"
+			config.SponsorId = "12345678"
+			config.ClientVersion = "1"
+			config.DisableTunnels = true
+			config.InproxyEnableProxy = true
+			config.InproxyMaxCommonClients = 10
+			config.InproxyMaxPersonalClients = 1
+			personalCompartmentID, err := inproxy.MakeID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.InproxyProxyPersonalCompartmentID = personalCompartmentID.String()
 
-	// Pre migration files and directories
-	oldDataStoreDirectory := filepath.Join(testDirectory, "datastore_old")
-	oldRemoteServerListname := "rsl"
-	oldObfuscatedServerListDirectoryName := "obfuscated_server_list"
-	oldObfuscatedServerListDirectory := filepath.Join(testDirectory, oldObfuscatedServerListDirectoryName)
-	oldUpgradeDownloadFilename := "upgrade"
-	oldRotatingNoticesFilename := "rotating_notices"
-	oldHomepageNoticeFilename := "homepage"
-
-	// Post migration data root directory
-	testDataRootDirectory := filepath.Join(testDirectory, "data_root_directory")
-
-	oldFileTree := FileTree{
-		Name: testDirectory,
-		Children: []FileTree{
-			{
-				Name: "datastore_old",
-				Children: []FileTree{
-					{
-						Name: "psiphon.boltdb",
-					},
-					{
-						Name: "psiphon.boltdb.lock",
-					},
-					{
-						Name: "non_tunnel_core_file_should_not_be_migrated",
-					},
-				},
-			},
-			{
-				Name: oldRemoteServerListname,
-			},
-			{
-				Name: oldRemoteServerListname + ".part",
-			},
-			{
-				Name: oldRemoteServerListname + ".part.etag",
-			},
-			{
-				Name:     oldObfuscatedServerListDirectoryName,
-				Children: oslDirChildrenPreMigration,
-			},
-			{
-				Name: oldRotatingNoticesFilename,
-			},
-			{
-				Name: oldRotatingNoticesFilename + ".1",
-			},
-			{
-				Name: oldHomepageNoticeFilename,
-			},
-			{
-				Name: oldUpgradeDownloadFilename,
-			},
-			{
-				Name: oldUpgradeDownloadFilename + ".1234",
-			},
-			{
-				Name: oldUpgradeDownloadFilename + ".1234.part",
-			},
-			{
-				Name: oldUpgradeDownloadFilename + ".1234.part.etag",
-			},
-			{
-				Name: "data_root_directory",
-				Children: []FileTree{
-					{
-						Name: "non_tunnel_core_file_should_not_be_clobbered",
-					},
-				},
-			},
-		},
-	}
-
-	// Write test files
-	traverseFileTree(func(tree FileTree, path string) {
-		if tree.Children == nil || len(tree.Children) == 0 {
-			if !common.FileExists(path) {
-				f, err := os.Create(path)
-				if err != nil {
-					suite.T().Fatalf("Failed to create test file %s with error: %s", path, err.Error())
+			err = config.Commit(false)
+			if testCase.expectedError != "" {
+				if err == nil || !strings.Contains(err.Error(), testCase.expectedError) {
+					t.Fatalf("expected %q, got %v", testCase.expectedError, err)
 				}
-				f.Close()
+				return
 			}
-		} else {
-			if !common.FileExists(path) {
-				err := os.Mkdir(path, os.ModePerm)
-				if err != nil {
-					suite.T().Fatalf("Failed to create test directory %s with error: %s", path, err.Error())
-				}
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}, "", oldFileTree)
-
-	// Create config with legacy config values
-	config := &Config{
-		DataRootDirectory:                            testDataRootDirectory,
-		MigrateRotatingNoticesFilename:               filepath.Join(testDirectory, oldRotatingNoticesFilename),
-		MigrateHomepageNoticesFilename:               filepath.Join(testDirectory, oldHomepageNoticeFilename),
-		MigrateDataStoreDirectory:                    oldDataStoreDirectory,
-		PropagationChannelId:                         "ABCDEFGH",
-		SponsorId:                                    "12345678",
-		LocalSocksProxyPort:                          0,
-		LocalHttpProxyPort:                           0,
-		MigrateRemoteServerListDownloadFilename:      filepath.Join(testDirectory, oldRemoteServerListname),
-		MigrateObfuscatedServerListDownloadDirectory: oldObfuscatedServerListDirectory,
-		MigrateUpgradeDownloadFilename:               filepath.Join(testDirectory, oldUpgradeDownloadFilename),
-	}
-
-	// Commit config, this is where file migration happens
-	err = config.Commit(true)
-	if err != nil {
-		suite.T().Fatal("Error committing config:", err)
-		return
-	}
-
-	expectedNewTree := FileTree{
-		Name: testDirectory,
-		Children: []FileTree{
-			{
-				Name: "data_root_directory",
-				Children: []FileTree{
-					{
-						Name: "non_tunnel_core_file_should_not_be_clobbered",
-					},
-					{
-						Name: "ca.psiphon.PsiphonTunnel.tunnel-core",
-						Children: []FileTree{
-							{
-								Name: "migration_complete",
-							},
-							{
-								Name: "remote_server_list",
-							},
-							{
-								Name: "remote_server_list.part",
-							},
-							{
-								Name: "remote_server_list.part.etag",
-							},
-							{
-								Name: "datastore",
-								Children: []FileTree{
-									{
-										Name: "psiphon.boltdb",
-									},
-									{
-										Name: "psiphon.boltdb.lock",
-									},
-								},
-							},
-							{
-								Name: "osl",
-								Children: []FileTree{
-									{
-										Name: "osl-registry",
-									},
-									{
-										Name: "osl-registry.cached",
-									},
-									{
-										Name: "osl-1",
-									},
-									{
-										Name: "osl-1.part",
-									},
-								},
-							},
-							{
-								Name: "upgrade",
-							},
-							{
-								Name: "upgrade.1234",
-							},
-							{
-								Name: "upgrade.1234.part",
-							},
-							{
-								Name: "upgrade.1234.part.etag",
-							},
-							{
-								Name: "notices",
-							},
-							{
-								Name: "notices.1",
-							},
-							{
-								Name: "homepage",
-							},
-						},
-					},
-				},
-			},
-			{
-				Name: "datastore_old",
-				Children: []FileTree{
-					{
-						Name: "non_tunnel_core_file_should_not_be_migrated",
-					},
-				},
-			},
-		},
-	}
-
-	// The OSL directory will have been deleted if it has no children after
-	// migration.
-	if oslDirChildrenPostMigration != nil {
-		oslDir := FileTree{
-			Name:     oldObfuscatedServerListDirectoryName,
-			Children: []FileTree{*oslDirChildrenPostMigration},
-		}
-		expectedNewTree.Children = append(expectedNewTree.Children, oslDir)
-	}
-
-	// Read the test directory into a file tree
-	testDirectoryTree, err := buildDirectoryTree("", testDirectory)
-	if err != nil {
-		suite.T().Fatal("Failed to build directory tree:", err)
-	}
-
-	// Enumerate the file paths, relative to the test directory,
-	// of each file in the test directory after migration.
-	testDirectoryFilePaths := make(map[string]int)
-	traverseFileTree(func(tree FileTree, path string) {
-		if val, ok := testDirectoryFilePaths[path]; ok {
-			testDirectoryFilePaths[path] = val + 1
-		} else {
-			testDirectoryFilePaths[path] = 1
-		}
-	}, "", *testDirectoryTree)
-
-	// Enumerate the file paths, relative to the test directory,
-	// of each file we expect to exist in the test directory tree
-	// after migration.
-	expectedTestDirectoryFilePaths := make(map[string]int)
-	traverseFileTree(func(tree FileTree, path string) {
-		if val, ok := expectedTestDirectoryFilePaths[path]; ok {
-			expectedTestDirectoryFilePaths[path] = val + 1
-		} else {
-			expectedTestDirectoryFilePaths[path] = 1
-		}
-	}, "", expectedNewTree)
-
-	// The set of expected file paths and set of actual  file paths should be
-	// identical.
-
-	for k := range expectedTestDirectoryFilePaths {
-		_, ok := testDirectoryFilePaths[k]
-		if ok {
-			// Prevent redundant checks
-			delete(testDirectoryFilePaths, k)
-		} else {
-			suite.T().Errorf("Expected %s to exist in directory", k)
-		}
-	}
-
-	for k := range testDirectoryFilePaths {
-		if _, ok := expectedTestDirectoryFilePaths[k]; !ok {
-			suite.T().Errorf("%s in directory but not expected", k)
-		}
+			resolved := config.getProxyLimitsConfig()
+			actual := [5]any{
+				resolved.ReducedStartTime, resolved.ReducedEndTime,
+				resolved.ReducedMaxCommonClients,
+				resolved.ReducedUpstreamBytesPerSecond,
+				resolved.ReducedDownstreamBytesPerSecond,
+			}
+			if actual != testCase.expected {
+				t.Fatalf("unexpected reduced limits: got %v, want %v", actual, testCase.expected)
+			}
+			if _, err := common.NewProxyLimits(resolved); err != nil {
+				t.Fatalf("resolved limits rejected: %v", err)
+			}
+		})
 	}
 }
 
-// FileTree represents a file or directory in a file tree.
-// There is no need to distinguish between the two in our tests.
-type FileTree struct {
-	Name     string
-	Children []FileTree
-}
-
-// traverseFileTree traverses a file tree and emits the filepath of each node.
-//
-// For example:
-//
-//	a
-//	├── b
-//	│   ├── 1
-//	│   └── 2
-//	└── c
-//	    └── 3
-//
-// Will result in: ["a", "a/b", "a/b/1", "a/b/2", "a/c", "a/c/3"].
-func traverseFileTree(f func(node FileTree, nodePath string), basePath string, tree FileTree) {
-	filePath := filepath.Join(basePath, tree.Name)
-	f(tree, filePath)
-	if tree.Children == nil || len(tree.Children) == 0 {
-		return
-	}
-	for _, childTree := range tree.Children {
-		traverseFileTree(f, filePath, childTree)
-	}
-}
-
-// buildDirectoryTree creates a file tree, with the given directory as its root,
-// representing the directory structure that exists relative to the given directory.
-func buildDirectoryTree(basePath, directoryName string) (*FileTree, error) {
-
-	tree := &FileTree{
-		Name:     directoryName,
-		Children: nil,
-	}
-
-	dirPath := filepath.Join(basePath, directoryName)
-	files, err := ioutil.ReadDir(dirPath)
-	if err != nil {
-		return nil, errors.Tracef("Failed to read directory %s with error: %s", dirPath, err.Error())
-	}
-
-	if len(files) > 0 {
-		for _, file := range files {
-			if file.IsDir() {
-				filePath := filepath.Join(basePath, directoryName)
-				childTree, err := buildDirectoryTree(filePath, file.Name())
-				if err != nil {
-					return nil, err
-				}
-				tree.Children = append(tree.Children, *childTree)
-			} else {
-				tree.Children = append(tree.Children, FileTree{
-					Name:     file.Name(),
-					Children: nil,
-				})
+func TestControllerProxyReducedLimits(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		inproxy bool
+		light   bool
+	}{
+		{"Inproxy", true, false},
+		{"Light", false, true},
+		{"Combined", true, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if testCase.inproxy && !inproxy.Enabled() {
+				t.Skip("In-proxy is not enabled")
 			}
-		}
+			config := newRunningLightProxyTestConfig(t)
+			config.InproxyEnableProxy = testCase.inproxy
+			config.EnableRunningLightProxy = testCase.light
+			err := json.Unmarshal([]byte(`{
+				"ProxyMaxCommonClients": 10,
+				"ProxyReducedStartTime": "01:00", "ProxyReducedEndTime": "02:00",
+				"ProxyReducedMaxCommonClients": 4
+			}`), config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := config.Commit(false); err != nil {
+				t.Fatal(err)
+			}
+			controller, err := NewController(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.SetCommonProxyLimits(10, 0, 0); err == nil ||
+				!strings.Contains(err.Error(), "reduced limits configured") {
+				t.Fatalf("expected reduced schedule to prevent dynamic updates, got %v", err)
+			}
+		})
 	}
 
-	return tree, nil
+	t.Run("SharedLimitsOverrideScheduleFields", func(t *testing.T) {
+		config := newRunningLightProxyTestConfig(t)
+		err := json.Unmarshal([]byte(`{
+			"ProxyReducedStartTime": "invalid", "ProxyReducedEndTime": "invalid",
+			"ProxyReducedMaxCommonClients": -1,
+			"ProxyReducedUpstreamBytesPerSecond": -1,
+			"ProxyReducedDownstreamBytesPerSecond": -1,
+			"InproxyReducedStartTime": "invalid", "InproxyReducedEndTime": "invalid",
+			"InproxyReducedMaxCommonClients": -1,
+			"InproxyReducedLimitUpstreamBytesPerSecond": -1,
+			"InproxyReducedLimitDownstreamBytesPerSecond": -1
+		}`), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		limits, err := common.NewProxyLimits(&common.ProxyLimitsConfig{
+			MaxCommonClients: 10, MaxPersonalClients: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.ProxyLimits = limits
+		if err := config.Commit(false); err != nil {
+			t.Fatal(err)
+		}
+		controller, err := NewController(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if controller.proxyLimits != limits {
+			t.Fatal("controller did not use the supplied shared limits")
+		}
+		if err := controller.SetCommonProxyLimits(10, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("PersonalLimitRequiresCompartmentID", func(t *testing.T) {
+		config := newRunningLightProxyTestConfig(t)
+		maxCommonClients := 10
+		config.ProxyMaxCommonClients = &maxCommonClients
+		config.ProxyPersonalCompartmentID = ""
+		err := config.Commit(false)
+		if err == nil || !strings.Contains(
+			err.Error(), "no personal compartment ID") {
+
+			t.Fatalf("unexpected Commit result: %v", err)
+		}
+
+		config = newRunningLightProxyTestConfig(t)
+		config.ProxyMaxCommonClients = &maxCommonClients
+		config.ProxyPersonalCompartmentID = ""
+		config.ProxyMaxPersonalClients = nil
+		if err := config.Commit(false); err != nil {
+			t.Fatal(err)
+		}
+		controller, err := NewController(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.SetPersonalProxyLimits(1, 0, 0); err == nil {
+			t.Fatal("unexpected personal limit without compartment ID")
+		}
+		if err := controller.SetPersonalProxyLimits(0, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // stubDeviceBinder is a DeviceBinder that records the device name it would
@@ -742,6 +679,10 @@ func TestInproxySplitInterfaceCommonClients(t *testing.T) {
 		}
 		t.Cleanup(func() { os.RemoveAll(dataRootDirectory) })
 
+		personalCompartmentID, err := inproxy.MakeID()
+		if err != nil {
+			t.Fatal(err)
+		}
 		return &Config{
 			DataRootDirectory:                        dataRootDirectory,
 			PropagationChannelId:                     "ABCDEFGH",
@@ -752,6 +693,7 @@ func TestInproxySplitInterfaceCommonClients(t *testing.T) {
 			InproxyProxySplitUpstreamInterfaceName:   "upstream0",
 			InproxyProxySplitDownstreamInterfaceName: "downstream0",
 			InproxyMaxPersonalClients:                1,
+			InproxyProxyPersonalCompartmentID:        personalCompartmentID.String(),
 		}
 	}
 

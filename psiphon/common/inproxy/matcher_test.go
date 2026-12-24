@@ -21,6 +21,7 @@ package inproxy
 
 import (
 	"context"
+	std_errors "errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -353,7 +354,7 @@ func runTestMatcher() error {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			proxyFunc(maxEntriesProxyResultChan, rateLimitProxyIP, matchProperties, 1*time.Microsecond, nil, true)
+			proxyFunc(maxEntriesProxyResultChan, rateLimitProxyIP, matchProperties, time.Second, nil, true)
 		}()
 	}
 
@@ -381,7 +382,7 @@ func runTestMatcher() error {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			clientFunc(maxEntriesClientResultChan, rateLimitClientIP, matchProperties, 1*time.Microsecond)
+			clientFunc(maxEntriesClientResultChan, rateLimitClientIP, matchProperties, time.Second)
 		}()
 	}
 
@@ -479,6 +480,58 @@ func runTestMatcher() error {
 	err = <-proxyResultChan
 	if err == nil || !strings.HasSuffix(err.Error(), "no pending answer") {
 		return errors.Tracef("unexpected result: %v", err)
+	}
+
+	// Test: cancellation of a matched offer while the offer queue is locked
+
+	offerCtx, cancelOffer := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelOffer()
+	cancelledOfferResult := make(chan error, 1)
+	go func() {
+		_, _, _, err := m.Offer(offerCtx, clientIP, makeOffer(geoIPData2, false))
+		cancelledOfferResult <- err
+	}()
+
+	announcement := makeAnnouncement(geoIPData1)
+	announceCtx, cancelAnnounce := context.WithTimeout(context.Background(), time.Second)
+	_, _, err = m.Announce(announceCtx, proxyIP, announcement)
+	cancelAnnounce()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	m.offerQueueMutex.Lock()
+	cancelOffer()
+	_, lookupErr := m.AnnouncementHasPersonalCompartmentIDs(
+		announcement.ProxyID, announcement.ConnectionID)
+	key := m.pendingAnswerKey(announcement.ProxyID, announcement.ConnectionID)
+	_, pendingAnswerRetained := m.pendingAnswers.Get(key)
+	answerErr := m.Answer(&MatchAnswer{
+		ProxyID:      announcement.ProxyID,
+		ConnectionID: announcement.ConnectionID,
+	})
+	select {
+	case err = <-cancelledOfferResult:
+	case <-time.After(time.Second):
+		m.offerQueueMutex.Unlock()
+		return errors.TraceNew("cancelled offer did not return while queue locked")
+	}
+	m.offerQueueMutex.Unlock()
+
+	if !std_errors.Is(lookupErr, errNoPendingAnswer) {
+		return errors.Tracef("unexpected pending answer lookup after cancellation: %v", lookupErr)
+	}
+	if pendingAnswerRetained {
+		return errors.TraceNew("pending answer retained after cancelled lookup")
+	}
+	if !std_errors.Is(answerErr, errNoPendingAnswer) {
+		return errors.Tracef("unexpected answer result after cancellation: %v", answerErr)
+	}
+	if !std_errors.Is(err, context.Canceled) {
+		return errors.Tracef("unexpected cancelled offer result: %v", err)
+	}
+	if _, ok := m.pendingAnswers.Get(key); ok {
+		return errors.TraceNew("pending answer retained after cancellation")
 	}
 
 	// Test: no compartment match
@@ -829,6 +882,169 @@ func runTestMatcher() error {
 	}
 
 	return nil
+}
+
+func TestMatcherProxyQuality(t *testing.T) {
+
+	type testProxy struct {
+		natType    NATType
+		isPriority bool
+		hasQuality bool
+	}
+
+	priorityUnknown := testProxy{natType: NATTypeUnknown, isPriority: true}
+	priorityNAT := testProxy{natType: NATTypeFullCone, isPriority: true}
+	priorityQuality := testProxy{natType: NATTypeUnknown, isPriority: true, hasQuality: true}
+	priorityQualityNAT := testProxy{natType: NATTypeFullCone, isPriority: true, hasQuality: true}
+	ordinaryUnknown := testProxy{natType: NATTypeUnknown}
+	ordinaryNAT := testProxy{natType: NATTypeFullCone}
+	ordinaryQuality := testProxy{natType: NATTypeUnknown, hasQuality: true}
+
+	probeLimitProxies := []testProxy{priorityNAT}
+	for i := 0; i < matcherMaxBetterMatchProbe; i++ {
+		probeLimitProxies = append(probeLimitProxies, priorityUnknown)
+	}
+	probeLimitProxies = append(probeLimitProxies, priorityQuality)
+
+	// A better NAT match at the probe limit does not extend the probe.
+	fixedProbeLimitProxies := []testProxy{}
+	for i := 0; i < matcherMaxBetterMatchProbe; i++ {
+		fixedProbeLimitProxies = append(fixedProbeLimitProxies, priorityUnknown)
+	}
+	fixedProbeLimitProxies = append(
+		fixedProbeLimitProxies, priorityNAT, priorityUnknown, priorityQuality)
+
+	for _, test := range []struct {
+		name          string
+		proxies       []testProxy
+		expectedMatch int
+	}{
+		{
+			name:          "quality_after_preferred_nat",
+			proxies:       []testProxy{priorityNAT, priorityQuality, priorityNAT},
+			expectedMatch: 1,
+		},
+		{
+			name:          "quality_without_preferred_nat",
+			proxies:       []testProxy{priorityUnknown, priorityQuality},
+			expectedMatch: 1,
+		},
+		{
+			name:          "quality_with_preferred_nat",
+			proxies:       []testProxy{priorityNAT, priorityQualityNAT, priorityQuality},
+			expectedMatch: 1,
+		},
+		{
+			name:          "first_nat_match_without_quality",
+			proxies:       []testProxy{priorityUnknown, priorityNAT, priorityNAT},
+			expectedMatch: 1,
+		},
+		{
+			name:          "first_quality_match",
+			proxies:       []testProxy{priorityQuality, priorityQualityNAT},
+			expectedMatch: 0,
+		},
+		{
+			name:          "priority_before_non_priority",
+			proxies:       []testProxy{priorityUnknown, ordinaryNAT},
+			expectedMatch: 0,
+		},
+		{
+			name:          "non_priority_quality_ignored",
+			proxies:       []testProxy{ordinaryUnknown, ordinaryQuality, ordinaryNAT},
+			expectedMatch: 2,
+		},
+		{
+			name:          "non_priority_without_preferred_nat",
+			proxies:       []testProxy{ordinaryUnknown, ordinaryQuality},
+			expectedMatch: 0,
+		},
+		{
+			name:          "quality_beyond_probe_limit",
+			proxies:       probeLimitProxies,
+			expectedMatch: 0,
+		},
+		{
+			name:          "nat_match_does_not_extend_probe_limit",
+			proxies:       fixedProbeLimitProxies,
+			expectedMatch: matcherMaxBetterMatchProbe,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+
+			const proxyASN = "65537"
+			const clientASN = "65538"
+			const otherClientASN = "65539"
+
+			quality := NewProxyQuality()
+			m := NewMatcher(&MatcherConfig{
+				Logger:            testutils.NewTestLogger(),
+				ProxyQualityState: quality,
+				AllowMatch:        func(common.GeoIPData, common.GeoIPData) bool { return true },
+			})
+
+			// Call matchOffer directly so all candidates are queued before matching.
+
+			compartmentIDs := []ID{{1}}
+			var announcements []*announcementEntry
+			for i, proxy := range test.proxies {
+				proxyID := ID{byte(i + 1)}
+
+				// All proxies have quality for another ASN, so the priority
+				// candidates qualify even without quality for this client.
+				counts := ProxyQualityASNCounts{otherClientASN: 1}
+				if proxy.hasQuality {
+					counts[clientASN] = 1
+				}
+				quality.AddQuality(MakeProxyQualityKey(proxyID, proxyASN), counts)
+
+				announcement := &announcementEntry{
+					ctx: context.Background(),
+					announcement: &MatchAnnouncement{
+						ProxyID: proxyID,
+						Properties: MatchProperties{
+							IsPriority:           proxy.isPriority,
+							ProtocolVersion:      LatestProtocolVersion,
+							CommonCompartmentIDs: compartmentIDs,
+							GeoIPData:            common.GeoIPData{Country: "C1", ASN: proxyASN},
+							NATType:              proxy.natType,
+						},
+					},
+				}
+				if err := m.addAnnouncementEntry(announcement); err != nil {
+					t.Fatal(err)
+				}
+				announcements = append(announcements, announcement)
+			}
+
+			offer := &offerEntry{
+				ctx: context.Background(),
+				offer: &MatchOffer{
+					Properties: MatchProperties{
+						ProtocolVersion:      LatestProtocolVersion,
+						CommonCompartmentIDs: compartmentIDs,
+						GeoIPData:            common.GeoIPData{Country: "C2", ASN: clientASN},
+						NATType:              NATTypeUnknown,
+					},
+				},
+			}
+
+			var metrics MatcherMetrics
+			m.announcementQueueMutex.Lock()
+			m.offerQueueMutex.Lock()
+			match, index, hasQuality := m.matchOffer(offer, &metrics)
+			m.offerQueueMutex.Unlock()
+			m.announcementQueueMutex.Unlock()
+
+			expected := test.proxies[test.expectedMatch]
+			if match != announcements[test.expectedMatch] || index != test.expectedMatch {
+				t.Fatalf("unexpected match at index %d; want %d", index, test.expectedMatch)
+			}
+			if hasQuality != (expected.isPriority && expected.hasQuality) {
+				t.Fatalf("unexpected match hasQuality: %v", hasQuality)
+			}
+		})
+	}
 }
 
 func randomIPAddress() string {
@@ -1277,7 +1493,8 @@ func BenchmarkMatcherQueue(b *testing.B) {
 					b.Fatal(errors.Trace(err).Error())
 				}
 
-				match, _ := m.matchOffer(offerEntry)
+				var metrics MatcherMetrics
+				match, _, _ := m.matchOffer(offerEntry, &metrics)
 				if match == nil {
 					b.Fatal(errors.TraceNew("unexpected no match").Error())
 				}
@@ -1285,5 +1502,463 @@ func BenchmarkMatcherQueue(b *testing.B) {
 				m.removeAnnouncementEntry(false, match)
 			}
 		})
+	}
+}
+
+// TestMatcherLoadLimit checks which announces and offers are allowed in the
+// load limiting state, and that the rejected ones are not reported to the
+// caller as a MatcherLimitError.
+func TestMatcherLoadLimit(t *testing.T) {
+
+	makeID := func() ID {
+		ID, err := MakeID()
+		if err != nil {
+			t.Fatal(errors.Trace(err).Error())
+		}
+		return ID
+	}
+
+	// The matcher is not started, so that enqueued entries are not matched
+	// and queue lengths are stable.
+	newMatcher := func() *Matcher {
+		return NewMatcher(
+			&MatcherConfig{
+				Logger:            testutils.NewTestLogger(),
+				ProxyQualityState: NewProxyQuality(),
+				IsLoadLimiting:    func() bool { return true },
+				AllowMatch:        func(common.GeoIPData, common.GeoIPData) bool { return true },
+			})
+	}
+
+	commonProperties := &MatchProperties{
+		ProtocolVersion:      LatestProtocolVersion,
+		CommonCompartmentIDs: []ID{makeID()},
+	}
+
+	personalProperties := &MatchProperties{
+		ProtocolVersion:        LatestProtocolVersion,
+		PersonalCompartmentIDs: []ID{makeID()},
+	}
+
+	addAnnouncements := func(m *Matcher, count int) {
+		for i := 0; i < count; i++ {
+			err := m.addAnnouncementEntry(&announcementEntry{
+				ctx:     context.Background(),
+				limitIP: "127.0.0.1",
+				announcement: &MatchAnnouncement{
+					Properties:   *commonProperties,
+					ProxyID:      makeID(),
+					ConnectionID: makeID(),
+				},
+				offerChan: make(chan *MatchOffer, 1),
+			})
+			if err != nil {
+				t.Fatal(errors.Trace(err).Error())
+			}
+		}
+	}
+
+	addOffers := func(m *Matcher, count int) {
+		for i := 0; i < count; i++ {
+			err := m.addOfferEntry(&offerEntry{
+				ctx:        context.Background(),
+				limitIP:    "127.0.0.1",
+				offer:      &MatchOffer{Properties: *commonProperties},
+				answerChan: make(chan *answerInfo, 1),
+			})
+			if err != nil {
+				t.Fatal(errors.Trace(err).Error())
+			}
+		}
+	}
+
+	// An allowed announce or offer is enqueued and then times out, as there
+	// is no matching.
+	timeout := 10 * time.Millisecond
+
+	announce := func(m *Matcher, properties *MatchProperties) error {
+		ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
+		defer cancelFunc()
+		_, _, err := m.Announce(
+			ctx,
+			randomIPAddress(),
+			&MatchAnnouncement{
+				Properties:   *properties,
+				ProxyID:      makeID(),
+				ConnectionID: makeID(),
+			})
+		return err
+	}
+
+	offer := func(m *Matcher, properties *MatchProperties) error {
+		ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
+		defer cancelFunc()
+		_, _, _, err := m.Offer(
+			ctx,
+			randomIPAddress(),
+			&MatchOffer{Properties: *properties})
+		return err
+	}
+
+	const (
+		allowed = iota
+		rejected
+	)
+
+	check := func(name string, err error, expected int) {
+		t.Helper()
+		result := allowed
+		if err == nil {
+			t.Errorf("%s: unexpected success", name)
+			return
+		}
+		if strings.HasSuffix(err.Error(), "load limited") {
+			result = rejected
+			var limitError *MatcherLimitError
+			if std_errors.As(err, &limitError) {
+				t.Errorf("%s: unexpected limit error: %v", name, err)
+				return
+			}
+		} else if !strings.HasSuffix(err.Error(), "context deadline exceeded") {
+			t.Errorf("%s: unexpected error: %v", name, err)
+			return
+		}
+		if result != expected {
+			t.Errorf("%s: unexpected result %d: %v", name, result, err)
+		}
+	}
+
+	// Both queues are empty: everything is allowed.
+
+	m := newMatcher()
+	check("empty: common announce", announce(m, commonProperties), allowed)
+	check("empty: personal announce", announce(m, personalProperties), allowed)
+	check("empty: common offer", offer(m, commonProperties), allowed)
+	check("empty: personal offer", offer(m, personalProperties), allowed)
+
+	// Each queue is one entry below the floor: everything is allowed.
+
+	m = newMatcher()
+	addAnnouncements(m, matcherLoadLimitQueueFloor-1)
+	addOffers(m, matcherLoadLimitQueueFloor-1)
+	check("below floor: common announce", announce(m, commonProperties), allowed)
+	check("below floor: common offer", offer(m, commonProperties), allowed)
+
+	// The announcement queue is at the floor and the offer queue is empty:
+	// announces are rejected and offers are allowed.
+
+	m = newMatcher()
+	addAnnouncements(m, matcherLoadLimitQueueFloor)
+	check("long announcement queue: common announce",
+		announce(m, commonProperties), rejected)
+	check("long announcement queue: personal announce",
+		announce(m, personalProperties), rejected)
+	check("long announcement queue: common offer",
+		offer(m, commonProperties), allowed)
+	check("long announcement queue: personal offer",
+		offer(m, personalProperties), allowed)
+
+	// The offer queue is at the floor and the announcement queue is empty:
+	// offers are rejected and announces are allowed.
+
+	m = newMatcher()
+	addOffers(m, matcherLoadLimitQueueFloor)
+	check("long offer queue: common offer",
+		offer(m, commonProperties), rejected)
+	check("long offer queue: personal offer",
+		offer(m, personalProperties), rejected)
+	check("long offer queue: common announce",
+		announce(m, commonProperties), allowed)
+	check("long offer queue: personal announce",
+		announce(m, personalProperties), allowed)
+
+	// Both queues are at or above the floor. The offer queue is less than
+	// half the length of the announcement queue: offers are allowed.
+
+	m = newMatcher()
+	addAnnouncements(m, 3*matcherLoadLimitQueueFloor)
+	addOffers(m, matcherLoadLimitQueueFloor)
+	check("shorter offer queue: common announce",
+		announce(m, commonProperties), rejected)
+	check("shorter offer queue: common offer",
+		offer(m, commonProperties), allowed)
+
+	// The offer queue is now more than half the length of the announcement
+	// queue: neither is allowed.
+
+	addOffers(m, matcherLoadLimitQueueFloor)
+	check("similar queues: common announce",
+		announce(m, commonProperties), rejected)
+	check("similar queues: common offer",
+		offer(m, commonProperties), rejected)
+
+	// Both queues are at or above the floor. The announcement queue is less
+	// than half the length of the offer queue: announces are allowed.
+
+	m = newMatcher()
+	addOffers(m, 3*matcherLoadLimitQueueFloor)
+	addAnnouncements(m, matcherLoadLimitQueueFloor)
+	check("shorter announcement queue: common offer",
+		offer(m, commonProperties), rejected)
+	check("shorter announcement queue: common announce",
+		announce(m, commonProperties), allowed)
+
+	// Personal compartment entries are counted along with common
+	// compartment entries. With personal compartment announcements at the
+	// floor, both common and personal compartment announces are rejected,
+	// and offers are allowed.
+
+	addPersonalAnnouncements := func(m *Matcher, count int) {
+		for i := 0; i < count; i++ {
+			err := m.addAnnouncementEntry(&announcementEntry{
+				ctx:     context.Background(),
+				limitIP: "127.0.0.1",
+				announcement: &MatchAnnouncement{
+					Properties:   *personalProperties,
+					ProxyID:      makeID(),
+					ConnectionID: makeID(),
+				},
+				offerChan: make(chan *MatchOffer, 1),
+			})
+			if err != nil {
+				t.Fatal(errors.Trace(err).Error())
+			}
+		}
+	}
+
+	m = newMatcher()
+	addPersonalAnnouncements(m, matcherLoadLimitQueueFloor-1)
+	check("personal announcements below floor: common announce",
+		announce(m, commonProperties), allowed)
+	addPersonalAnnouncements(m, 1)
+	check("personal announcements at floor: common announce",
+		announce(m, commonProperties), rejected)
+	check("personal announcements at floor: personal announce",
+		announce(m, personalProperties), rejected)
+	check("personal announcements at floor: common offer",
+		offer(m, commonProperties), allowed)
+	check("personal announcements at floor: personal offer",
+		offer(m, personalProperties), allowed)
+
+	// The same applies to personal compartment offers.
+
+	addPersonalOffers := func(m *Matcher, count int) {
+		for i := 0; i < count; i++ {
+			err := m.addOfferEntry(&offerEntry{
+				ctx:        context.Background(),
+				limitIP:    "127.0.0.1",
+				offer:      &MatchOffer{Properties: *personalProperties},
+				answerChan: make(chan *answerInfo, 1),
+			})
+			if err != nil {
+				t.Fatal(errors.Trace(err).Error())
+			}
+		}
+	}
+
+	m = newMatcher()
+	addPersonalOffers(m, matcherLoadLimitQueueFloor-1)
+	check("personal offers below floor: common offer",
+		offer(m, commonProperties), allowed)
+	addPersonalOffers(m, 1)
+	check("personal offers at floor: common offer",
+		offer(m, commonProperties), rejected)
+	check("personal offers at floor: personal offer",
+		offer(m, personalProperties), rejected)
+	check("personal offers at floor: common announce",
+		announce(m, commonProperties), allowed)
+	check("personal offers at floor: personal announce",
+		announce(m, personalProperties), allowed)
+}
+
+// TestMatcherSkipOffers checks that a matching pass skips the offers whose
+// compartment type has no announcements, and stops once none of the remaining
+// offers has any announcement of its type.
+func TestMatcherSkipOffers(t *testing.T) {
+
+	makeID := func() ID {
+		ID, err := MakeID()
+		if err != nil {
+			t.Fatal(errors.Trace(err).Error())
+		}
+		return ID
+	}
+
+	// The matcher is not started; matching passes are run directly.
+	m := NewMatcher(
+		&MatcherConfig{
+			Logger:            testutils.NewTestLogger(),
+			ProxyQualityState: NewProxyQuality(),
+			AllowMatch:        func(common.GeoIPData, common.GeoIPData) bool { return true },
+		})
+
+	// The proxy and client GeoIP data differ, since common compartment
+	// matching excludes the same country and ASN.
+	proxyGeoIPData := common.GeoIPData{Country: "CA", ASN: "1"}
+	clientGeoIPData := common.GeoIPData{Country: "US", ASN: "2"}
+
+	commonCompartmentID := makeID()
+	personalCompartmentID := makeID()
+
+	addAnnouncement := func(isPersonal bool) *announcementEntry {
+		properties := MatchProperties{
+			ProtocolVersion: LatestProtocolVersion,
+			GeoIPData:       proxyGeoIPData,
+		}
+		if isPersonal {
+			properties.PersonalCompartmentIDs = []ID{personalCompartmentID}
+		} else {
+			properties.CommonCompartmentIDs = []ID{commonCompartmentID}
+		}
+		entry := &announcementEntry{
+			ctx:     context.Background(),
+			limitIP: "127.0.0.1",
+			announcement: &MatchAnnouncement{
+				Properties:   properties,
+				ProxyID:      makeID(),
+				ConnectionID: makeID(),
+			},
+			offerChan: make(chan *MatchOffer, 1),
+		}
+		err := m.addAnnouncementEntry(entry)
+		if err != nil {
+			t.Fatal(errors.Trace(err).Error())
+		}
+		return entry
+	}
+
+	addOffer := func(isPersonal bool) *offerEntry {
+		properties := MatchProperties{
+			ProtocolVersion: LatestProtocolVersion,
+			GeoIPData:       clientGeoIPData,
+		}
+		if isPersonal {
+			properties.PersonalCompartmentIDs = []ID{personalCompartmentID}
+		} else {
+			properties.CommonCompartmentIDs = []ID{commonCompartmentID}
+		}
+		entry := &offerEntry{
+			ctx:        context.Background(),
+			limitIP:    "127.0.0.1",
+			offer:      &MatchOffer{Properties: properties},
+			answerChan: make(chan *answerInfo, 1),
+		}
+		err := m.addOfferEntry(entry)
+		if err != nil {
+			t.Fatal(errors.Trace(err).Error())
+		}
+		return entry
+	}
+
+	checkPass := func(
+		name string,
+		expectedOffersVisited, expectedOffersWithoutEligibleQueue int64,
+		expectedAnnouncementsExamined int64,
+		expectedCommonOffers, expectedPersonalOffers int,
+		expectedCommonAnnouncements, expectedPersonalAnnouncements int) {
+
+		t.Helper()
+		m.GetMetrics()
+		m.matchAllOffers()
+		metrics := m.GetMetrics()
+		if metrics.PassCount != 1 ||
+			metrics.OffersVisited != expectedOffersVisited ||
+			metrics.OffersWithoutEligibleQueue != expectedOffersWithoutEligibleQueue ||
+			metrics.AnnouncementsExamined != expectedAnnouncementsExamined {
+			t.Errorf("%s: unexpected pass metrics: %+v", name, metrics)
+		}
+		commonOffers := int(m.commonOfferCount.Load())
+		personalOffers := int(m.personalOfferCount.Load())
+		if commonOffers != expectedCommonOffers ||
+			personalOffers != expectedPersonalOffers ||
+			m.offerQueue.Len() != commonOffers+personalOffers {
+			t.Errorf(
+				"%s: unexpected offer counts: %d %d",
+				name, commonOffers, personalOffers)
+		}
+		if m.announcementQueue.getCommonLen() != expectedCommonAnnouncements ||
+			m.announcementQueue.getPersonalLen() != expectedPersonalAnnouncements ||
+			m.announcementQueue.getLen() !=
+				expectedCommonAnnouncements+expectedPersonalAnnouncements {
+			t.Errorf(
+				"%s: unexpected announcement queue lengths: %d %d %d",
+				name,
+				m.announcementQueue.getCommonLen(),
+				m.announcementQueue.getPersonalLen(),
+				m.announcementQueue.getLen())
+		}
+	}
+
+	// With only a personal compartment announcement and only common
+	// compartment offers enqueued, the pass stops without visiting any
+	// offer.
+
+	numCommonOffers := 100
+	for i := 0; i < numCommonOffers; i++ {
+		addOffer(false)
+	}
+	personalAnnouncement := addAnnouncement(true)
+
+	checkPass("personal announcement only", 0, 0, 0, numCommonOffers, 0, 0, 1)
+
+	// A personal compartment offer, enqueued after the common compartment
+	// offers, is matched. The common compartment offers ahead of it are
+	// skipped, without examining any announcement, and remain enqueued.
+	// Each skipped offer is counted as an offer without an eligible queue.
+
+	personalOffer := addOffer(true)
+
+	checkPass(
+		"personal offer",
+		int64(numCommonOffers)+1, int64(numCommonOffers), 1,
+		numCommonOffers, 0, 0, 0)
+
+	select {
+	case matchedOffer := <-personalAnnouncement.offerChan:
+		if matchedOffer != personalOffer.offer {
+			t.Errorf("unexpected personal match")
+		}
+	default:
+		t.Errorf("missing personal match")
+	}
+
+	// With only a common compartment announcement enqueued, the first
+	// common compartment offer is matched, and the pass then stops without
+	// visiting the remaining offers, including a personal compartment
+	// offer.
+
+	personalOffer = addOffer(true)
+	commonAnnouncement := addAnnouncement(false)
+
+	checkPass("common announcement", 1, 0, 1, numCommonOffers-1, 1, 0, 0)
+
+	select {
+	case <-commonAnnouncement.offerChan:
+	default:
+		t.Errorf("missing common match")
+	}
+
+	// Offers of both types are matched in a single pass, in queue order.
+
+	commonAnnouncement = addAnnouncement(false)
+	personalAnnouncement = addAnnouncement(true)
+
+	checkPass(
+		"common and personal announcements",
+		int64(numCommonOffers), int64(numCommonOffers)-2, 2,
+		numCommonOffers-2, 0, 0, 0)
+
+	select {
+	case <-commonAnnouncement.offerChan:
+	default:
+		t.Errorf("missing common match")
+	}
+	select {
+	case matchedOffer := <-personalAnnouncement.offerChan:
+		if matchedOffer != personalOffer.offer {
+			t.Errorf("unexpected personal match")
+		}
+	default:
+		t.Errorf("missing personal match")
 	}
 }

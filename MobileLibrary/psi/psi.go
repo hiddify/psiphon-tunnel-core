@@ -482,17 +482,18 @@ var sendFeedbackResetNoticeWriter bool
 //     any underlying resources are cleaned up; failing to do so may result in
 //     data store corruption or other undefined behavior.
 //
-//   - Start and StartSendFeedback both make an attempt to migrate persistent
-//     files from legacy locations in a one-time operation. If these functions
-//     are called in parallel, then there is a chance that the migration attempts
-//     could execute at the same time and result in non-fatal errors in one, or
-//     both, of the migration operations.
-//
 //   - Calling StartSendFeedback or StopSendFeedback on the same call stack
 //     that the PsiphonProviderFeedbackHandler.SendFeedbackCompleted() callback
 //     is delivered on can cause a deadlock. I.E. the callback code must return
 //     so the wait group can complete and the lock acquired in StopSendFeedback
 //     can be released.
+//
+//   - configJson is validated in the same way as in Start. Certain tunnel dial
+//     configurations are disallowed, such as personal pairing combined with
+//     UpstreamProxyURL, and will cause StartSendFeedback to fail, even though
+//     the feedback upload does not dial tunnels. When only sending feedback,
+//     the caller should omit tunnel dial settings that are not required for
+//     the upload.
 func StartSendFeedback(
 	configJson,
 	diagnosticsJson,

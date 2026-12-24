@@ -19,9 +19,9 @@
 
 #import "NetworkID.h"
 #import "NetworkInterface.h"
+#import "DefaultRouteMonitor.h"
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 #import <CoreTelephony/CTCarrier.h>
-#import <SystemConfiguration/CaptiveNetwork.h>
 
 @implementation NetworkID
 
@@ -38,7 +38,7 @@
     // This method is not exact and relies on CFNetworkCopySystemProxySettings,
     // specifically it may not return tun interfaces for some VPNs on macOS.
     if (!tunnelWholeDevice) {
-        NSDictionary *_Nullable proxies = (__bridge NSDictionary *) CFNetworkCopySystemProxySettings();
+        NSDictionary *_Nullable proxies = (__bridge_transfer NSDictionary *) CFNetworkCopySystemProxySettings();
         for (NSString *interface in [proxies[@"__SCOPED__"] allKeys]) {
             if ([interface containsString:@"tun"] || [interface containsString:@"tap"] || [interface containsString:@"ppp"] || [interface containsString:@"ipsec"]) {
                 return @"VPN";
@@ -46,45 +46,50 @@
         }
     }
 
+    // Take the network type and the active interface name from one observation of the monitor. currentNetworkStatus
+    // is updated only after the monitor's reachability notification is delivered, so during a handoff it can be
+    // the previous network's type while the monitor already reports the new network's interface. The interface's
+    // address is read later and is not part of that observation.
+    NetworkReachability networkStatus = currentNetworkStatus;
+    NetworkPathState *_Nullable pathState = nil;
+    if (@available(iOS 12.0, *)) {
+        pathState = [(DefaultRouteMonitor *)reachability pathState];
+        if (pathState != nil) {
+            networkStatus = pathState.status;
+        }
+    }
+
     NSMutableString *networkID = [NSMutableString stringWithString:@"UNKNOWN"];
-    if (currentNetworkStatus == NetworkReachabilityReachableViaWiFi) {
+    if (networkStatus == NetworkReachabilityReachableViaWiFi) {
         [networkID setString:@"WIFI"];
-#if TARGET_OS_MAC && !TARGET_OS_IPHONE
+
+        // The access point's hardware address is deliberately not used: it identifies a single access point radio,
+        // not the network, so one network with several access points or bands would get several network IDs.
         NSError *err;
         NSString *activeInterfaceAddress =
-            [NetworkInterface getActiveInterfaceAddressWithReachability:reachability
-                                                andCurrentNetworkStatus:currentNetworkStatus
-                                                                  error:&err];
+            [NetworkInterface getActiveInterfaceAddressWithPathState:pathState
+                                             andCurrentNetworkStatus:networkStatus
+                                                               error:&err];
         if (err != nil) {
             NSString *localizedDescription = [NSString stringWithFormat:@"error getting active interface address %@", err.localizedDescription];
-            *outWarn = [[NSError alloc] initWithDomain:@"PsiphonTunnelError"
+            *outWarn = [[NSError alloc] initWithDomain:@"iOSLibrary"
                                                   code:1
                                               userInfo:@{NSLocalizedDescriptionKey:localizedDescription}];
             return networkID;
         }
         [networkID appendFormat:@"-%@", activeInterfaceAddress];
-#else
-        NSArray *networkInterfaceNames = (__bridge_transfer id)CNCopySupportedInterfaces();
-        for (NSString *networkInterfaceName in networkInterfaceNames) {
-            NSDictionary *networkInterfaceInfo = (__bridge_transfer id)CNCopyCurrentNetworkInfo((__bridge CFStringRef)networkInterfaceName);
-            if (networkInterfaceInfo[(__bridge NSString*)kCNNetworkInfoKeyBSSID]) {
-                [networkID appendFormat:@"-%@", networkInterfaceInfo[(__bridge NSString*)kCNNetworkInfoKeyBSSID]];
-            }
-        }
-#endif
-    } else if (currentNetworkStatus == NetworkReachabilityReachableViaCellular) {
+    } else if (networkStatus == NetworkReachabilityReachableViaCellular) {
         [networkID setString:@"MOBILE"];
 
 #if TARGET_OS_IOS
         if (@available(iOS 16.0, *)) {
-            // Testing showed that the IP address of the active interface uniquely identified the
-            // corresponding network and did not change over long periods of time, which makes it a
-            // useful addition to the network ID value.
+            // Use the active interface address as a best-effort network identifier now that
+            // CTCarrier no longer provides useful carrier codes.
             NSError *err;
             NSString *activeInterfaceAddress =
-                [NetworkInterface getActiveInterfaceAddressWithReachability:reachability
-                                                    andCurrentNetworkStatus:currentNetworkStatus
-                                                                      error:&err];
+                [NetworkInterface getActiveInterfaceAddressWithPathState:pathState
+                                                 andCurrentNetworkStatus:networkStatus
+                                                                   error:&err];
             if (err != nil) {
                 NSString *localizedDescription = [NSString stringWithFormat:@"error getting active interface address %@", err.localizedDescription];
                 *outWarn = [[NSError alloc] initWithDomain:@"iOSLibrary"
@@ -97,7 +102,11 @@
             // CTCarrier.mobileCountryCode and CTCarrier.mobileCountryCode deprecated
             // without replacement in iOS 16.0 https://developer.apple.com/forums/thread/714876.
             CTTelephonyNetworkInfo *telephonyNetworkinfo = [[CTTelephonyNetworkInfo alloc] init];
+            // subscriberCellularProvider is deprecated since iOS 12.0, but is still used before iOS 16.0.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
             CTCarrier *cellularProvider = [telephonyNetworkinfo subscriberCellularProvider];
+#pragma clang diagnostic pop
             if (cellularProvider != nil) {
                 NSString *mcc = [cellularProvider mobileCountryCode];
                 NSString *mnc = [cellularProvider mobileNetworkCode];
@@ -105,14 +114,14 @@
             }
         }
 #endif
-    } else if (currentNetworkStatus == NetworkReachabilityReachableViaWired) {
+    } else if (networkStatus == NetworkReachabilityReachableViaWired) {
         [networkID setString:@"WIRED"];
 
         NSError *err;
         NSString *activeInterfaceAddress =
-            [NetworkInterface getActiveInterfaceAddressWithReachability:reachability
-                                                andCurrentNetworkStatus:currentNetworkStatus
-                                                                  error:&err];
+            [NetworkInterface getActiveInterfaceAddressWithPathState:pathState
+                                             andCurrentNetworkStatus:networkStatus
+                                                               error:&err];
         if (err != nil) {
             NSString *localizedDescription = [NSString stringWithFormat:@"error getting active interface address %@", err.localizedDescription];
             *outWarn = [[NSError alloc] initWithDomain:@"iOSLibrary"
@@ -121,7 +130,7 @@
             return networkID;
         }
         [networkID appendFormat:@"-%@", activeInterfaceAddress];
-    } else if (currentNetworkStatus == NetworkReachabilityReachableViaLoopback) {
+    } else if (networkStatus == NetworkReachabilityReachableViaLoopback) {
         [networkID setString:@"LOOPBACK"];
     }
     return networkID;

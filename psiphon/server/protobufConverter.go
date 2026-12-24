@@ -160,6 +160,10 @@ func logFieldsToProtobuf(logFields LogFields) []*pbr.Router {
 
 	// Create and populate the specific metric message.
 	switch eventName {
+	case "config_reload":
+		msg := &pb.ConfigReload{}
+		protobufPopulateMessage(logFields, msg, eventName)
+		psiphondWrapped.Metric = &pb.Psiphond_ConfigReload{ConfigReload: msg}
 	case "server_tunnel":
 		msg := &pb.ServerTunnel{}
 		protobufPopulateMessage(logFields, msg, eventName)
@@ -425,7 +429,13 @@ func protobufPopulateMessageFromFields(logFields LogFields, msg proto.Message) {
 
 		// Handle special field names that might be mapped differently.
 		if err := setProtobufFieldValue(field, fieldType, logValue); err != nil {
-			panic(errors.Tracef("failed to set field value: %w", err))
+			// Leave the field unset. The value may be client-supplied, so
+			// neither it nor the error, which may quote it, is logged.
+			log.WithTraceFields(LogFields{
+				"field":      fieldName,
+				"value_type": fmt.Sprintf("%T", logValue),
+				"field_type": fieldType.Type.String(),
+			}).Warning("failed to convert protobuf log field")
 		}
 	}
 }
@@ -483,17 +493,7 @@ func setProtobufFieldValue(field reflect.Value, fieldType reflect.StructField, l
 		err = setProtobufPrimitiveField(field, fieldType, logValue)
 	}
 
-	if err != nil {
-		err = errors.Tracef(
-			"failed to convert field %s value `%v` type %T to %s : %w",
-			fieldType.Name,
-			logValue,
-			logValue,
-			fieldType.Type.String(),
-			errors.Trace(err))
-	}
-
-	return nil
+	return errors.Trace(err)
 }
 
 // setProtobufPointerField handles pointer fields by creating new instances

@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,14 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 	"github.com/miekg/dns"
 )
+
+// NormalizeHostAddress canonicalizes an IP literal or a domain without a port.
+func NormalizeHostAddress(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
 
 // Dialer is a custom network dialer.
 type Dialer func(context.Context, string, string) (net.Conn, error)
@@ -456,6 +465,14 @@ func GetRateLimitIP(strIP string) string {
 	// With IPv6, individual users or sites are commonly allocated a /64
 	// or /56, so rate limit by /56.
 	return IP.Mask(net.CIDRMask(56, 128)).String()
+}
+
+// GetRateLimitAddr is allocation-free GetRateLimitIP using netip.Addr.
+func GetRateLimitAddr(addr netip.Addr) netip.Addr {
+	if !addr.Is6() || addr.Is4In6() {
+		return addr
+	}
+	return netip.PrefixFrom(addr, 56).Masked().Addr()
 }
 
 // WriteTimeoutUDPConn sets write deadlines before each UDP packet write.

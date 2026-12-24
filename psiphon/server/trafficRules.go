@@ -38,7 +38,6 @@ const (
 	DEFAULT_MAX_TCP_PORT_FORWARD_COUNT                        = 512
 	DEFAULT_MAX_UDP_PORT_FORWARD_COUNT                        = 32
 	DEFAULT_MEEK_RATE_LIMITER_GARBAGE_COLLECTOR_TRIGGER_COUNT = 5000
-	DEFAULT_MEEK_RATE_LIMITER_REAP_HISTORY_FREQUENCY_SECONDS  = 300
 	DEFAULT_MEEK_RATE_LIMITER_MAX_ENTRIES                     = 1000000
 )
 
@@ -64,6 +63,11 @@ type TrafficRulesSet struct {
 	//
 	// When ExceptFilter is present, a client must match Filter and not match
 	// ExceptFilter.
+	//
+	// Note: filter fields that depend on the handshake, such as
+	// AuthorizedAccessTypes, do not match before the client's handshake
+	// completes. Until then, an ExceptFilter that uses these fields does not
+	// match, and Rules apply to every client that matches Filter.
 	FilteredRules []struct {
 		Filter       TrafficRulesFilter
 		ExceptFilter *TrafficRulesFilter
@@ -136,18 +140,15 @@ type TrafficRulesSet struct {
 	// is used when MeekRateLimiterGarbageCollectionTriggerCount is 0.
 	MeekRateLimiterGarbageCollectionTriggerCount int
 
-	// MeekRateLimiterReapHistoryFrequencySeconds specifies a schedule for
-	// reaping old records from the rate limit history.
-	//
-	// A default of DEFAULT_MEEK_RATE_LIMITER_REAP_HISTORY_FREQUENCY_SECONDS
-	// is used when MeekRateLimiterReapHistoryFrequencySeconds is 0.
-	//
-	// MeekRateLimiterReapHistoryFrequencySeconds is not applied upon hot
-	// reload.
-	MeekRateLimiterReapHistoryFrequencySeconds int
-
 	// MeekRateLimiterMaxEntries specifies a maximum size for the rate limit
 	// history.
+	//
+	// A default of DEFAULT_MEEK_RATE_LIMITER_MAX_ENTRIES is used when
+	// MeekRateLimiterMaxEntries is 0.
+	//
+	// Limitation: the rate limit history is created with this size when the
+	// meek server starts. A new value in a reloaded traffic rules file does
+	// not resize the history; it takes effect when psiphond restarts.
 	MeekRateLimiterMaxEntries int
 }
 
@@ -372,6 +373,7 @@ func NewTrafficRulesSet(filename string) (*TrafficRulesSet, error) {
 	set := &TrafficRulesSet{}
 
 	set.ReloadableFile = common.NewReloadableFile(
+		"traffic-rules-config",
 		filename,
 		true,
 		func(fileContent []byte, _ time.Time) error {
@@ -394,7 +396,7 @@ func NewTrafficRulesSet(filename string) (*TrafficRulesSet, error) {
 			set.MeekRateLimiterASNs = newSet.MeekRateLimiterASNs
 			set.MeekRateLimiterCities = newSet.MeekRateLimiterCities
 			set.MeekRateLimiterGarbageCollectionTriggerCount = newSet.MeekRateLimiterGarbageCollectionTriggerCount
-			set.MeekRateLimiterReapHistoryFrequencySeconds = newSet.MeekRateLimiterReapHistoryFrequencySeconds
+			set.MeekRateLimiterMaxEntries = newSet.MeekRateLimiterMaxEntries
 			set.DefaultRules = newSet.DefaultRules
 			set.FilteredRules = newSet.FilteredRules
 
@@ -403,7 +405,7 @@ func NewTrafficRulesSet(filename string) (*TrafficRulesSet, error) {
 			return nil
 		})
 
-	_, err := set.Reload()
+	err := set.Reload().Err()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -416,8 +418,7 @@ func (set *TrafficRulesSet) Validate() error {
 
 	if set.MeekRateLimiterHistorySize < 0 ||
 		set.MeekRateLimiterThresholdSeconds < 0 ||
-		set.MeekRateLimiterGarbageCollectionTriggerCount < 0 ||
-		set.MeekRateLimiterReapHistoryFrequencySeconds < 0 {
+		set.MeekRateLimiterGarbageCollectionTriggerCount < 0 {
 		return errors.TraceNew("MeekRateLimiter values must be >= 0")
 	}
 
@@ -476,6 +477,12 @@ func (set *TrafficRulesSet) Validate() error {
 	}
 
 	validateFilter := func(filter *TrafficRulesFilter) error {
+
+		// TODO: this accepts every handshake parameter name, but filters are
+		// matched against handshakeState.apiParams, which keeps only the
+		// baseAndDialParams. A filter on a handshake-only parameter, such as
+		// light_proxy_id, never matches. Make those parameters available for
+		// matching.
 		for paramName := range filter.HandshakeParameters {
 			validParamName := false
 			for _, paramSpec := range handshakeRequestParams {
@@ -1037,7 +1044,7 @@ func (rules *TrafficRules) disallowASN(
 // GetMeekRateLimiterConfig gets a snapshot of the meek rate limiter
 // configuration values.
 func (set *TrafficRulesSet) GetMeekRateLimiterConfig() (
-	int, int, []string, []string, []string, []string, []string, int, int, int) {
+	int, int, []string, []string, []string, []string, []string, int, int) {
 
 	set.ReloadableFile.RLock()
 	defer set.ReloadableFile.RUnlock()
@@ -1045,12 +1052,6 @@ func (set *TrafficRulesSet) GetMeekRateLimiterConfig() (
 	GCTriggerCount := set.MeekRateLimiterGarbageCollectionTriggerCount
 	if GCTriggerCount <= 0 {
 		GCTriggerCount = DEFAULT_MEEK_RATE_LIMITER_GARBAGE_COLLECTOR_TRIGGER_COUNT
-	}
-
-	reapFrequencySeconds := set.MeekRateLimiterReapHistoryFrequencySeconds
-	if reapFrequencySeconds <= 0 {
-		reapFrequencySeconds = DEFAULT_MEEK_RATE_LIMITER_REAP_HISTORY_FREQUENCY_SECONDS
-
 	}
 
 	maxEntries := set.MeekRateLimiterMaxEntries
@@ -1067,6 +1068,5 @@ func (set *TrafficRulesSet) GetMeekRateLimiterConfig() (
 		set.MeekRateLimiterASNs,
 		set.MeekRateLimiterCities,
 		GCTriggerCount,
-		reapFrequencySeconds,
 		maxEntries
 }

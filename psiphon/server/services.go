@@ -25,6 +25,7 @@ package server
 
 import (
 	"context"
+	std_errors "errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -98,6 +99,7 @@ func RunServices(configJSON []byte) (retErr error) {
 	if err != nil {
 		return errors.Trace(err)
 	}
+	defer support.GeoIPService.Close()
 
 	startupFields := buildinfo.GetBuildInfo().ToMap()
 	startupFields["GODEBUG"] = os.Getenv("GODEBUG")
@@ -126,6 +128,8 @@ func RunServices(configJSON []byte) (retErr error) {
 			DownstreamPacketQueueSize:   config.PacketTunnelDownstreamPacketQueueSize,
 			SessionIdleExpirySeconds:    config.PacketTunnelSessionIdleExpirySeconds,
 			AllowBogons:                 config.AllowBogons,
+			ExcludedIPv4Subnets:         config.packetTunnelExcludedIPv4Subnets,
+			DisableHostSubnetDiscovery:  config.PacketTunnelDisableHostSubnetDiscovery,
 		})
 		if err != nil {
 			return errors.Trace(err)
@@ -150,6 +154,9 @@ func RunServices(configJSON []byte) (retErr error) {
 	}
 
 	if config.DSLRelayServiceAddress != "" {
+		// Limitation: untrusted Light clients use 0.0.0.0 and None GeoIP
+		// for DSL. The log formatter has no sshClient context, so DSL logs
+		// omit reported GeoIP and is_untrusted_client_geoip.
 		support.dslRelay, err = dsl.NewRelay(&dsl.RelayConfig{
 			Logger:                        CommonLogger(log),
 			CACertificatesFilename:        config.DSLRelayCACertificatesFilename,
@@ -570,6 +577,8 @@ func logServerLoad(
 	serverLoad.Add(support.ReplayCache.GetMetrics())
 
 	serverLoad.Add(support.ServerTacticsParametersCache.GetMetrics())
+	serverLoad.Add(support.TunnelServer.GetInproxyBrokerMetrics())
+	serverLoad.Add(support.TunnelServer.GetQUICMetrics())
 
 	upstreamStats, protocolStats, regionStats :=
 		support.TunnelServer.GetLoadStats()
@@ -659,7 +668,7 @@ type SupportServices struct {
 }
 
 // NewSupportServices initializes a new SupportServices.
-func NewSupportServices(config *Config) (*SupportServices, error) {
+func NewSupportServices(config *Config) (retSupport *SupportServices, retErr error) {
 
 	trafficRulesSet, err := NewTrafficRulesSet(config.TrafficRulesFilename)
 	if err != nil {
@@ -680,6 +689,11 @@ func NewSupportServices(config *Config) (*SupportServices, error) {
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	defer func() {
+		if retErr != nil {
+			geoIPService.Close()
+		}
+	}()
 
 	dnsResolver, err := NewDNSResolver(config.DNSResolverIPAddress)
 	if err != nil {
@@ -724,7 +738,8 @@ func NewSupportServices(config *Config) (*SupportServices, error) {
 
 // Reload reinitializes traffic rules, psinet database, and geo IP database
 // components. If any component fails to reload, an error is logged and
-// Reload proceeds, using the previous state of the component.
+// Reload proceeds, using the previous state of the component. Each file's
+// load and post-action results are logged as config_reload events.
 func (support *SupportServices) Reload() {
 
 	reloaders := append(
@@ -740,96 +755,87 @@ func (support *SupportServices) Reload() {
 		reloaders = append(reloaders, support.dslRelay)
 	}
 
-	reloadDiscovery := func(reloadedTactics bool) {
-		err := support.discovery.reload(reloadedTactics)
-		if err != nil {
-			log.WithTraceFields(
-				LogFields{"error": errors.Trace(err)}).Warning(
-				"failed to reload discovery")
-			return
-		}
-	}
-
-	// Note: established clients aren't notified when tactics change after a
-	// reload; new tactics will be obtained on the next client handshake or
-	// tactics request.
-
-	reloadTactics := func() {
-
-		// Don't use stale tactics.
-		support.ReplayCache.Flush()
-		support.ServerTacticsParametersCache.Flush()
-
-		err := support.TunnelServer.ReloadTactics()
-		if err != nil {
-			log.WithTraceFields(
-				LogFields{"error": errors.Trace(err)}).Warning(
-				"failed to reload tunnel server tactics")
-		}
-
-		if support.Config.RunPacketManipulator {
-			err := reloadPacketManipulationSpecs(support)
-			if err != nil {
-				log.WithTraceFields(
-					LogFields{"error": errors.Trace(err)}).Warning(
-					"failed to reload packet manipulation specs")
-			}
-		}
-
-		reloadDiscovery(true)
-
-		if support.dslRelay != nil {
-			err := dslReloadRelayTactics(support)
-			if err != nil {
-				log.WithTraceFields(
-					LogFields{"error": errors.Trace(err)}).Warning(
-					"failed to reload DSL relay tactics")
-			}
-
-		}
-	}
-
 	// Take these actions only after the corresponding Reloader has reloaded.
 	// In both the traffic rules and OSL cases, there is some impact from state
 	// reset, so the reset should be avoided where possible.
 	//
-	// Note: if both tactics and psinet are reloaded at the same time and
-	// the discovery strategy tactic has changed, then discovery will be reloaded
-	// twice.
-	reloadPostActions := map[common.Reloader]func(){
-		support.TrafficRulesSet: func() { support.TunnelServer.ResetAllClientTrafficRules() },
-		support.OSLConfig:       func() { support.TunnelServer.ResetAllClientOSLConfigs() },
-		support.TacticsServer:   reloadTactics,
-		support.PsinetDatabase:  func() { reloadDiscovery(false) },
+	// Established clients aren't notified when tactics change after a reload;
+	// new tactics will be obtained on the next client handshake or tactics
+	// request.
+	//
+	// Limitation: if both tactics and psinet are reloaded at the same time
+	// and the discovery strategy tactic has changed, then discovery will be
+	// reloaded twice.
+
+	reloadDiscovery := func(reloadedTactics bool) error {
+		return errors.TraceMsg(support.discovery.reload(reloadedTactics), "reload discovery")
+	}
+
+	tacticsPostActions := []func() error{
+		func() error {
+			// Don't use stale tactics.
+			support.ReplayCache.Flush()
+			support.ServerTacticsParametersCache.Flush()
+			return errors.TraceMsg(support.TunnelServer.ReloadTactics(), "reload tunnel server tactics")
+		},
+	}
+	if support.Config.RunPacketManipulator {
+		tacticsPostActions = append(tacticsPostActions, func() error {
+			return errors.TraceMsg(reloadPacketManipulationSpecs(support), "reload packet manipulation specs")
+		})
+	}
+	tacticsPostActions = append(tacticsPostActions, func() error {
+		return reloadDiscovery(true)
+	})
+	if support.dslRelay != nil {
+		tacticsPostActions = append(tacticsPostActions, func() error {
+			return errors.TraceMsg(dslReloadRelayTactics(support), "reload DSL relay tactics")
+		})
+	}
+
+	reloadPostActions := map[common.Reloader][]func() error{
+		support.TrafficRulesSet: {func() error {
+			support.TunnelServer.ResetAllClientTrafficRules()
+			return nil
+		}},
+		support.OSLConfig: {func() error {
+			support.TunnelServer.ResetAllClientOSLConfigs()
+			return nil
+		}},
+		support.TacticsServer: tacticsPostActions,
+		support.PsinetDatabase: {func() error {
+			return reloadDiscovery(false)
+		}},
 	}
 
 	for _, reloader := range reloaders {
 
-		if !reloader.WillReload() {
-			// Skip logging
-			continue
-		}
+		results := reloader.Reload(reloadPostActions[reloader]...)
 
-		// "reloaded" flag indicates if file was actually reloaded or ignored
-		reloaded, err := reloader.Reload()
-
-		if reloaded {
-			if action, ok := reloadPostActions[reloader]; ok {
-				action()
+		for _, result := range results {
+			err := std_errors.Join(result.Errors...)
+			if err != nil {
+				log.WithTraceFields(
+					LogFields{
+						"name":      result.Name,
+						"file_path": result.FilePath,
+						"error":     err}).Error("reload failed")
+				// Keep running. A failed load retains the previous state; a
+				// failed post action retains the newly loaded state.
 			}
-		}
 
-		if err != nil {
-			log.WithTraceFields(
-				LogFields{
-					"reloader": reloader.ReloadLogDescription(),
-					"error":    err}).Error("reload failed")
-			// Keep running with previous state
-		} else {
-			log.WithTraceFields(
-				LogFields{
-					"reloader": reloader.ReloadLogDescription(),
-					"reloaded": reloaded}).Info("reload success")
+			reloadErrors := make([]string, len(result.Errors))
+			for i, err := range result.Errors {
+				reloadErrors[i] = err.Error()
+			}
+			log.LogRawFieldsWithTimestamp(LogFields{
+				"event_name":  "config_reload",
+				"name":        result.Name,
+				"file_path":   result.FilePath,
+				"reloaded":    result.Reloaded,
+				"hash_sha256": result.HashSHA256,
+				"errors":      reloadErrors,
+			})
 		}
 	}
 }

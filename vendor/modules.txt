@@ -27,7 +27,7 @@ github.com/Psiphon-Inc/rotate-safe-writer
 # github.com/Psiphon-Inc/uds-ipc v1.0.1
 ## explicit; go 1.24.0
 github.com/Psiphon-Inc/uds-ipc
-# github.com/Psiphon-Labs/bolt v0.0.0-20260921192800-17f196515990
+# github.com/Psiphon-Labs/bolt v0.0.0-20261020160549-5e39149d57c2
 ## explicit; go 1.12
 github.com/Psiphon-Labs/bolt
 # github.com/Psiphon-Labs/consistent v0.0.0-20240322131436-20aaa4e05737
@@ -39,7 +39,7 @@ github.com/Psiphon-Labs/covert-dtls/pkg/fingerprints
 github.com/Psiphon-Labs/covert-dtls/pkg/mimicry
 github.com/Psiphon-Labs/covert-dtls/pkg/randomize
 github.com/Psiphon-Labs/covert-dtls/pkg/utils
-# github.com/Psiphon-Labs/pion-ice/v4 v4.0.0-20260423180031-37d6e92d021f
+# github.com/Psiphon-Labs/pion-ice/v4 v4.0.0-20261026204224-ea8b9a9ff059
 ## explicit; go 1.24.0
 github.com/Psiphon-Labs/pion-ice/v4
 github.com/Psiphon-Labs/pion-ice/v4/internal/atomic
@@ -47,7 +47,7 @@ github.com/Psiphon-Labs/pion-ice/v4/internal/fakenet
 github.com/Psiphon-Labs/pion-ice/v4/internal/netutil
 github.com/Psiphon-Labs/pion-ice/v4/internal/stun
 github.com/Psiphon-Labs/pion-ice/v4/internal/taskloop
-# github.com/Psiphon-Labs/pion-webrtc/v4 v4.0.0-20260423180049-7ff453f9681a
+# github.com/Psiphon-Labs/pion-webrtc/v4 v4.0.0-20261026144143-b3b8f4477c88
 ## explicit; go 1.24.0
 github.com/Psiphon-Labs/pion-webrtc/v4
 github.com/Psiphon-Labs/pion-webrtc/v4/internal/fmtp
@@ -55,7 +55,7 @@ github.com/Psiphon-Labs/pion-webrtc/v4/internal/mux
 github.com/Psiphon-Labs/pion-webrtc/v4/internal/util
 github.com/Psiphon-Labs/pion-webrtc/v4/pkg/media
 github.com/Psiphon-Labs/pion-webrtc/v4/pkg/rtcerr
-# github.com/Psiphon-Labs/psiphon-tls v0.0.0-20260612202619-4944f00a8304
+# github.com/Psiphon-Labs/psiphon-tls v0.0.0-20261215140023-68dec182873d
 ## explicit; go 1.26
 github.com/Psiphon-Labs/psiphon-tls
 github.com/Psiphon-Labs/psiphon-tls/internal/boring
@@ -82,7 +82,7 @@ github.com/Psiphon-Labs/psiphon-tls/internal/fips140deps/godebug
 github.com/Psiphon-Labs/psiphon-tls/internal/fips140tls
 github.com/Psiphon-Labs/psiphon-tls/internal/impl
 github.com/Psiphon-Labs/psiphon-tls/internal/sysrand
-# github.com/Psiphon-Labs/quic-go v0.0.0-20250527153145-79fe45fb83b1
+# github.com/Psiphon-Labs/quic-go v0.0.0-20261123191126-dd96c1dca9f8
 ## explicit; go 1.23
 github.com/Psiphon-Labs/quic-go
 github.com/Psiphon-Labs/quic-go/http3
@@ -113,8 +113,8 @@ github.com/Psiphon-Labs/utls/internal/quicvarint
 github.com/Psiphon-Labs/utls/internal/quicvarint/protocol
 github.com/Psiphon-Labs/utls/internal/tls12
 github.com/Psiphon-Labs/utls/internal/tls13
-# github.com/andybalholm/brotli v1.1.1
-## explicit; go 1.13
+# github.com/andybalholm/brotli v1.2.7
+## explicit; go 1.22
 github.com/andybalholm/brotli
 github.com/andybalholm/brotli/matchfinder
 # github.com/armon/go-proxyproto v0.0.0-20180202201750-5b7edb60ff5f
@@ -141,17 +141,9 @@ github.com/cespare/xxhash
 # github.com/cheekybits/genny v0.0.0-20170328200008-9127e812e1e9
 ## explicit
 github.com/cheekybits/genny/generic
-# github.com/cognusion/go-cache-lru v0.0.0-20170419142635-f73e2280ecea
-## explicit
-github.com/cognusion/go-cache-lru
-# github.com/davecgh/go-spew v1.1.1
-## explicit
-github.com/davecgh/go-spew/spew
 # github.com/dchest/siphash v1.2.3
 ## explicit; go 1.16
 github.com/dchest/siphash
-# github.com/deckarep/golang-set v0.0.0-20171013212420-1d4478f51bed
-## explicit
 # github.com/dgraph-io/badger v1.5.4-0.20180815194500-3a87f6d9c273
 ## explicit
 github.com/dgraph-io/badger
@@ -247,13 +239,14 @@ github.com/kamstrup/intmap
 # github.com/kardianos/osext v0.0.0-20190222173326-2bc1f35cddc0
 ## explicit
 github.com/kardianos/osext
-# github.com/klauspost/compress v1.18.0
-## explicit; go 1.22
+# github.com/klauspost/compress v1.20.3
+## explicit; go 1.25
 github.com/klauspost/compress
 github.com/klauspost/compress/fse
 github.com/klauspost/compress/huff0
 github.com/klauspost/compress/internal/cpuinfo
 github.com/klauspost/compress/internal/le
+github.com/klauspost/compress/internal/regmask
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/zstd
 github.com/klauspost/compress/zstd/internal/xxhash
@@ -341,7 +334,7 @@ github.com/pion/dtls/v2/pkg/protocol/alert
 github.com/pion/dtls/v2/pkg/protocol/extension
 github.com/pion/dtls/v2/pkg/protocol/handshake
 github.com/pion/dtls/v2/pkg/protocol/recordlayer
-# github.com/pion/dtls/v3 v3.1.5
+# github.com/pion/dtls/v3 v3.1.14
 ## explicit; go 1.24.0
 github.com/pion/dtls/v3
 github.com/pion/dtls/v3/internal/ciphersuite
@@ -427,12 +420,16 @@ github.com/pion/transport/v2/utils/xor
 ## explicit; go 1.24.0
 github.com/pion/transport/v4
 github.com/pion/transport/v4/deadline
-github.com/pion/transport/v4/netctx
 github.com/pion/transport/v4/packetio
 github.com/pion/transport/v4/replaydetector
 github.com/pion/transport/v4/stdnet
 github.com/pion/transport/v4/utils/xor
 github.com/pion/transport/v4/vnet
+# github.com/pion/transport/v5 v5.0.0
+## explicit; go 1.24.0
+github.com/pion/transport/v5/deadline
+github.com/pion/transport/v5/netctx
+github.com/pion/transport/v5/replaydetector
 # github.com/pion/turn/v4 v4.1.4
 ## explicit; go 1.21
 github.com/pion/turn/v4
@@ -447,9 +444,6 @@ github.com/pires/go-proxyproto
 # github.com/pkg/errors v0.9.1
 ## explicit
 github.com/pkg/errors
-# github.com/pmezard/go-difflib v1.0.0
-## explicit
-github.com/pmezard/go-difflib/difflib
 # github.com/power-devops/perfstat v0.0.0-20210106213030-5aafc221ea8c
 ## explicit; go 1.14
 github.com/power-devops/perfstat
@@ -517,16 +511,18 @@ github.com/shadowsocks/go-shadowsocks2/socks
 github.com/shirou/gopsutil/v4/common
 github.com/shirou/gopsutil/v4/cpu
 github.com/shirou/gopsutil/v4/internal/common
-# github.com/shoenig/go-m1cpu v0.1.6
-## explicit; go 1.20
+# github.com/shoenig/go-m1cpu v0.2.3
+## explicit; go 1.26
 github.com/shoenig/go-m1cpu
 # github.com/sirupsen/logrus v1.9.3
 ## explicit; go 1.13
 github.com/sirupsen/logrus
-# github.com/stretchr/testify v1.11.1
+# github.com/stretchr/testify v1.12.1
 ## explicit; go 1.17
 github.com/stretchr/testify/assert
 github.com/stretchr/testify/assert/yaml
+github.com/stretchr/testify/internal/difflib
+github.com/stretchr/testify/internal/spew
 github.com/stretchr/testify/require
 github.com/stretchr/testify/suite
 # github.com/syndtr/gocapability v0.0.0-20170704070218-db04d3cc01c8
@@ -573,8 +569,11 @@ github.com/zeebo/blake3/internal/utils
 gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/goptlib
 # go.uber.org/mock v0.4.0
 ## explicit; go 1.20
-# golang.org/x/crypto v0.54.0
-## explicit; go 1.25.0
+# go.yaml.in/yaml/v3 v3.0.5
+## explicit; go 1.16
+go.yaml.in/yaml/v3
+# golang.org/x/crypto v0.58.0
+## explicit; go 1.26.0
 golang.org/x/crypto/blake2b
 golang.org/x/crypto/blake2s
 golang.org/x/crypto/blowfish
@@ -593,13 +592,13 @@ golang.org/x/crypto/sha3
 # golang.org/x/exp v0.0.0-20240110193028-0dcbfd608b1e
 ## explicit; go 1.20
 golang.org/x/exp/rand
-# golang.org/x/mod v0.37.0
-## explicit; go 1.25.0
+# golang.org/x/mod v0.41.0
+## explicit; go 1.26.0
 golang.org/x/mod/internal/lazyregexp
 golang.org/x/mod/module
 golang.org/x/mod/semver
-# golang.org/x/net v0.56.0
-## explicit; go 1.25.0
+# golang.org/x/net v0.62.0
+## explicit; go 1.26.0
 golang.org/x/net/bpf
 golang.org/x/net/dns/dnsmessage
 golang.org/x/net/http/httpguts
@@ -618,21 +617,21 @@ golang.org/x/net/nettest
 golang.org/x/net/proxy
 golang.org/x/net/route
 golang.org/x/net/trace
-# golang.org/x/sync v0.22.0
-## explicit; go 1.25.0
+# golang.org/x/sync v0.24.0
+## explicit; go 1.26.0
 golang.org/x/sync/errgroup
-# golang.org/x/sys v0.47.0
-## explicit; go 1.25.0
+# golang.org/x/sys v0.49.0
+## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/plan9
 golang.org/x/sys/unix
 golang.org/x/sys/windows
 golang.org/x/sys/windows/registry
-# golang.org/x/term v0.45.0
-## explicit; go 1.25.0
+# golang.org/x/term v0.47.0
+## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.40.0
-## explicit; go 1.25.0
+# golang.org/x/text v0.43.0
+## explicit; go 1.26.0
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
@@ -640,17 +639,15 @@ golang.org/x/text/unicode/norm
 # golang.org/x/time v0.14.0
 ## explicit; go 1.24.0
 golang.org/x/time/rate
-# golang.org/x/tools v0.47.0
-## explicit; go 1.25.0
+# golang.org/x/tools v0.51.0
+## explicit; go 1.26.0
 golang.org/x/tools/go/ast/astutil
 golang.org/x/tools/go/ast/edge
 golang.org/x/tools/go/ast/inspector
 golang.org/x/tools/go/gcexportdata
 golang.org/x/tools/go/packages
 golang.org/x/tools/go/types/objectpath
-golang.org/x/tools/go/types/typeutil
 golang.org/x/tools/imports
-golang.org/x/tools/internal/aliases
 golang.org/x/tools/internal/event
 golang.org/x/tools/internal/event/core
 golang.org/x/tools/internal/event/keys
@@ -659,10 +656,11 @@ golang.org/x/tools/internal/gcimporter
 golang.org/x/tools/internal/gocommand
 golang.org/x/tools/internal/gopathwalk
 golang.org/x/tools/internal/imports
+golang.org/x/tools/internal/modindex
+golang.org/x/tools/internal/moremaps
 golang.org/x/tools/internal/packagesinternal
 golang.org/x/tools/internal/pkgbits
 golang.org/x/tools/internal/stdlib
-golang.org/x/tools/internal/typeparams
 golang.org/x/tools/internal/typesinternal
 golang.org/x/tools/internal/versions
 # golang.zx2c4.com/wireguard v0.0.0-20230325221338-052af4a8072b
@@ -706,11 +704,7 @@ google.golang.org/protobuf/types/descriptorpb
 google.golang.org/protobuf/types/gofeaturespb
 google.golang.org/protobuf/types/known/anypb
 google.golang.org/protobuf/types/known/timestamppb
-# gopkg.in/yaml.v3 v3.0.1
-## explicit
-gopkg.in/yaml.v3
 # tailscale.com v1.58.2
 ## explicit; go 1.21
 tailscale.com/wgengine/winnet
-# gitlab.com/yawning/obfs4.git => github.com/jmwample/obfs4 v0.0.0-20230725223418-2d2e5b4a16ba
 # github.com/pion/dtls/v2 => ./replace/dtls

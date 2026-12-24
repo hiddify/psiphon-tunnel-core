@@ -32,10 +32,10 @@ import (
 
 	"github.com/Psiphon-Labs/consistent"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 	"github.com/cespare/xxhash"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/time/rate"
 )
@@ -56,8 +56,7 @@ const (
 	brokerPendingServerReportsMaxSize = 100000
 	brokerMetricName                  = "inproxy_broker"
 
-	brokerRateLimiterReapHistoryFrequencySeconds = 300
-	brokerRateLimiterMaxCacheEntries             = 1000000
+	brokerRateLimiterMaxCacheEntries = 1000000
 )
 
 // LookupGeoIP is a callback for providing GeoIP lookup service.
@@ -99,7 +98,7 @@ type Broker struct {
 	initiatorSessions       *InitiatorSessions
 	responderSessions       *ResponderSessions
 	matcher                 *Matcher
-	pendingServerReports    *lrucache.Cache
+	pendingServerReports    *lrucache.LRUCache[string, *pendingServerReport]
 	proxyQualityState       *ProxyQualityState
 	knownServerInitiatorIDs sync.Map
 
@@ -117,7 +116,7 @@ type Broker struct {
 	enableProxyQualityMutex sync.Mutex
 	enableProxyQuality      atomic.Bool
 
-	dslRequestRateLimiters    *lrucache.Cache
+	dslRequestRateLimiters    *lrucache.LRUCache[string, *rate.Limiter]
 	dslRequestRateLimitParams atomic.Value
 }
 
@@ -177,7 +176,8 @@ type BrokerConfig struct {
 	// AllowDomainFrontedDestinations is a callback which can indicate whether
 	// a client with the given GeoIP data is allowed to specify a proxied
 	// destination for a domain fronted protocol. When false, only direct
-	// address destinations are allowed.
+	// address destinations are allowed. If nil, domain fronted destinations
+	// are disallowed.
 	//
 	// While tactics may may be set to instruct clients to use only direct
 	// server tunnel protocols, with IP address destinations, this callback
@@ -227,6 +227,12 @@ type BrokerConfig struct {
 	// ObfuscationRootSecret broker's secure session long term obfuscation key.
 	ObfuscationRootSecret ObfuscationSecret
 
+	// ObfuscationAntiReplayHistorySize specifies the size of a brokers
+	// replay history. See common/inproxy.newObfuscationReplayHistory for
+	// more details. If not specified, a default value is used. Specify a
+	// negative value to disable history.
+	ObfuscationAntiReplayHistorySize int
+
 	// ServerEntrySignaturePublicKey is the key used to verify Psiphon server
 	// entry signatures.
 	ServerEntrySignaturePublicKey string
@@ -257,6 +263,16 @@ type BrokerConfig struct {
 	// can be included, per list, in one request. If 0, the value
 	// MaxCompartmentIDs is used.
 	MaxCompartmentIDs int
+
+	// Session cache limits; see ResponderSessions. Sessions with clients
+	// and sessions with proxies and servers are cached separately, as are
+	// sessions that are not yet established. When 0, defaults are used.
+	// These values are applied only when the broker is created.
+	PendingSessionsMaxSize     int
+	ClientSessionsMaxSize      int
+	ClientSessionsTTL          time.Duration
+	ProxyServerSessionsMaxSize int
+	ProxyServerSessionsTTL     time.Duration
 }
 
 // BrokerLoggedEvent is an error type which indicates that the broker has
@@ -288,16 +304,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 
 	initiatorSessions := NewInitiatorSessions(config.PrivateKey)
 
-	// responderSessions are secure sessions initiated by clients and proxies
-	// and used to send requests to the broker. Clients and proxies are
-	// configured to establish sessions only with specified broker public keys.
-
-	responderSessions, err := NewResponderSessions(
-		config.PrivateKey, config.ObfuscationRootSecret)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// The broker ID is the broker's session public key in Curve25519 form.
 	publicKey, err := config.PrivateKey.GetPublicKey()
 	if err != nil {
@@ -314,7 +320,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 		config:            config,
 		brokerID:          ID(brokerID),
 		initiatorSessions: initiatorSessions,
-		responderSessions: responderSessions,
 		matcher: NewMatcher(&MatcherConfig{
 			Logger: config.Logger,
 
@@ -337,16 +342,37 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 
 		proxyQualityState: proxyQuality,
 
-		dslRequestRateLimiters: lrucache.NewWithLRU(
-			0,
-			time.Duration(brokerRateLimiterReapHistoryFrequencySeconds)*time.Second,
-			brokerRateLimiterMaxCacheEntries),
+		dslRequestRateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+			DefaultTTL: 0,
+			MaxEntries: brokerRateLimiterMaxCacheEntries,
+		}),
 	}
 
-	b.pendingServerReports = lrucache.NewWithLRU(
-		common.ValueOrDefault(config.PendingServerReportsTTL, brokerPendingServerReportsTTL),
-		1*time.Minute,
-		brokerPendingServerReportsMaxSize)
+	// responderSessions are secure sessions initiated by clients, proxies
+	// and servers, and used to send requests to the broker. Clients and
+	// proxies are configured to establish sessions only with specified
+	// broker public keys.
+
+	b.responderSessions, err = NewPrioritizedResponderSessions(
+		config.PrivateKey,
+		config.ObfuscationRootSecret,
+		config.ObfuscationAntiReplayHistorySize,
+		b.classifySession,
+		&ResponderSessionsLimits{
+			PendingMaxSize:  config.PendingSessionsMaxSize,
+			MaxSize:         config.ClientSessionsMaxSize,
+			TTL:             config.ClientSessionsTTL,
+			PriorityMaxSize: config.ProxyServerSessionsMaxSize,
+			PriorityTTL:     config.ProxyServerSessionsTTL,
+		})
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	b.pendingServerReports = lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *pendingServerReport]{
+		DefaultTTL: common.ValueOrDefault(config.PendingServerReportsTTL, brokerPendingServerReportsTTL),
+		MaxEntries: brokerPendingServerReportsMaxSize,
+	})
 
 	b.proxyAnnounceTimeout.Store(int64(config.ProxyAnnounceTimeout))
 	b.clientOfferTimeout.Store(int64(config.ClientOfferTimeout))
@@ -402,6 +428,12 @@ func (b *Broker) SetCommonCompartmentIDs(
 	return errors.Trace(b.initializeCommonCompartmentIDHashing(
 		commonCompartmentIDs,
 		sponsorCommonCompartmentIDs))
+}
+
+// GetMatcherMetrics returns a snapshot of metrics from completed matching
+// passes and resets the accumulated metrics.
+func (b *Broker) GetMatcherMetrics() MatcherMetrics {
+	return b.matcher.GetMetrics()
 }
 
 // SetTimeouts sets new timeout values, replacing the previous configuration.
@@ -626,6 +658,42 @@ func (b *Broker) HandleSessionPacket(
 			"HandlePacket returned packet and error")
 	}
 	return outPacket, nil
+}
+
+// classifySession gives high priority to sessions with proxies and with
+// known servers, so that these sessions, which are fewer and longer lived,
+// are not evicted to make room for sessions with clients. Clients include
+// in-proxy clients and DSL clients.
+//
+// Limitations:
+//   - A session is classified by its first request, which any initiator can
+//     send.
+//   - A server is known only after the broker has received a client offer for
+//     that server; see knownServerInitiatorIDs. A session established by a
+//     server before then, such as after a broker restart, has default
+//     priority until the server establishes a new session.
+//
+// Implements the ClassifySession callback.
+func (b *Broker) classifySession(
+	initiatorID ID, firstRequest []byte) SessionPriority {
+
+	recordType, err := peekRecordPreambleType(firstRequest)
+	if err != nil {
+		return SessionPriorityDefault
+	}
+
+	switch recordType {
+	case recordTypeAPIProxyAnnounceRequest,
+		recordTypeAPIProxyAnswerRequest:
+		return SessionPriorityHigh
+	case recordTypeAPIServerProxyQualityRequest:
+		_, ok := b.knownServerInitiatorIDs.Load(initiatorID)
+		if ok {
+			return SessionPriorityHigh
+		}
+	}
+
+	return SessionPriorityDefault
 }
 
 // handleProxyAnnounce receives a proxy announcement, awaits a matching
@@ -928,7 +996,10 @@ func (b *Broker) handleProxyAnnounce(
 		var limitError *MatcherLimitError
 		limited := std_errors.As(err, &limitError)
 
-		timeout := announceCtx.Err() == context.DeadlineExceeded
+		// Treat deadline expiry detected before context cancellation as no-match
+		// to avoid unnecessary broker resets.
+		timeout := announceCtx.Err() == context.DeadlineExceeded ||
+			std_errors.Is(err, context.DeadlineExceeded)
 
 		if !limited && !timeout {
 			return nil, errors.Trace(err)
@@ -1062,6 +1133,7 @@ func (b *Broker) handleClientOffer(
 	var matchMetrics *MatchMetrics
 	var timedOut bool
 	var limitedErr error
+	var serverSessionReused bool
 
 	// Always log the outcome.
 	defer func() {
@@ -1087,6 +1159,7 @@ func (b *Broker) handleClientOffer(
 			logFields["proxy_port_mapping_types"] = proxyMatchAnnouncement.Properties.PortMappingTypes
 			logFields["preferred_nat_match"] =
 				clientMatchOffer.Properties.IsPreferredNATMatch(&proxyMatchAnnouncement.Properties)
+			logFields["server_session_reused"] = serverSessionReused
 
 			// TODO: also log proxy ice_candidate_types and has_IPv4/6; for the
 			// client, these values are added by ValidateAndGetLogFields.
@@ -1117,7 +1190,8 @@ func (b *Broker) handleClientOffer(
 	// avoid submitting invalid candidates (see comment in
 	// processSDPAddresses), so all invalid candidates are removed and the
 	// remaining SDP is used. Filtered candidate information is logged in
-	// logFields.
+	// logFields. The related addresses of the remaining candidates are
+	// replaced.
 	//
 	// In personal pairing mode, RFC 1918/4193 private IP addresses are
 	// permitted in exchanged SDPs and not filtered out.
@@ -1250,7 +1324,10 @@ func (b *Broker) handleClientOffer(
 		var limitError *MatcherLimitError
 		limited := std_errors.As(err, &limitError)
 
+		// Treat deadline expiry detected before context cancellation as no-match
+		// to avoid unnecessary broker resets.
 		timeout := offerCtx.Err() == context.DeadlineExceeded ||
+			std_errors.Is(err, context.DeadlineExceeded) ||
 			std_errors.Is(err, errOfferDropped)
 
 		// A no-match response is sent in the case of a timeout awaiting a
@@ -1354,7 +1431,7 @@ func (b *Broker) handleClientOffer(
 	// As a future enhancement, consider adding a _tunneled_ client relay
 	// of a server response acknowledging the broker report.
 
-	relayPacket, err := b.initiateRelayedServerReport(
+	relayPacket, isSessionReused, err := b.initiateRelayedServerReport(
 		serverParams,
 		proxyAnswer.ConnectionID,
 		&BrokerServerReport{
@@ -1378,6 +1455,7 @@ func (b *Broker) handleClientOffer(
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	serverSessionReused = isSessionReused
 
 	// Select the protocol version. The matcher has already checked
 	// negotiateProtocolVersion, so failure is not expected.
@@ -1423,6 +1501,7 @@ func (b *Broker) handleProxyAnswer(
 	var proxyAnswer *MatchAnswer
 	var sdpMetrics *webRTCSDPMetrics
 	var answerError string
+	var noAwaitingClient bool
 
 	// The proxy ID is an implicit parameter: it's the proxy's session public
 	// key.
@@ -1434,6 +1513,9 @@ func (b *Broker) handleProxyAnswer(
 			logFields = b.config.APIParameterLogFieldFormatter("", geoIPData, nil)
 		}
 		logFields["broker_event"] = "proxy-answer"
+		if retErr == nil {
+			logFields["no_awaiting_client"] = noAwaitingClient
+		}
 		logFields["broker_id"] = b.brokerID
 		logFields["proxy_id"] = proxyID
 		logFields["elapsed_time"] = time.Since(startTime) / time.Millisecond
@@ -1466,7 +1548,8 @@ func (b *Broker) handleProxyAnswer(
 	// avoid submitting invalid candidates (see comment in
 	// processSDPAddresses), so all invalid candidates are removed and the
 	// remaining SDP is used. Filtered candidate information is logged in
-	// logFields.
+	// logFields. The related addresses of the remaining candidates are
+	// replaced.
 	//
 	// In personal pairing mode, RFC 1918/4193 private IP addresses are
 	// permitted in exchanged SDPs and not filtered out.
@@ -1478,6 +1561,7 @@ func (b *Broker) handleProxyAnswer(
 		if std_errors.Is(err, errNoPendingAnswer) {
 			// Return a response. This avoids returning a
 			// broker-client-resetting 404 in this case.
+			noAwaitingClient = true
 			responsePayload, err := MarshalProxyAnswerResponse(
 				&ProxyAnswerResponse{NoAwaitingClient: true})
 			if err != nil {
@@ -1534,6 +1618,7 @@ func (b *Broker) handleProxyAnswer(
 			if std_errors.Is(err, errNoPendingAnswer) {
 				// Return a response. This avoids returning a
 				// broker-client-resetting 404 in this case.
+				noAwaitingClient = true
 				responsePayload, err := MarshalProxyAnswerResponse(
 					&ProxyAnswerResponse{NoAwaitingClient: true})
 				if err != nil {
@@ -1675,6 +1760,7 @@ func (b *Broker) handleClientRelayedPacket(
 	var logFields common.LogFields
 	var relayedPacketRequest *ClientRelayedPacketRequest
 	var serverID string
+	var serverSessionReset bool
 
 	// Always log the outcome.
 	defer func() {
@@ -1689,6 +1775,9 @@ func (b *Broker) handleClientRelayedPacket(
 		}
 		if serverID != "" {
 			logFields["destination_server_id"] = serverID
+		}
+		if serverSessionReset {
+			logFields["server_session_reset"] = true
 		}
 		if retErr != nil {
 			logFields["error"] = retErr.Error()
@@ -1726,7 +1815,7 @@ func (b *Broker) handleClientRelayedPacket(
 		// client should also abandon the dial.
 		return nil, errors.TraceNew("no pending report")
 	}
-	pendingServerReport := entry.(*pendingServerReport)
+	pendingServerReport := entry
 
 	serverID = pendingServerReport.serverID
 
@@ -1737,8 +1826,9 @@ func (b *Broker) handleClientRelayedPacket(
 	// The non-waiting session establishment mode is used for broker/server
 	// sessions: if multiple clients concurrently try to relay new sessions,
 	// all establishments will happen in parallel without forcing any clients
-	// to wait for one client to lead the establishment. The last established
-	// session will be retained for reuse.
+	// to wait for one client to lead the establishment. The first
+	// established session is retained for reuse; see
+	// initiateRelayedServerReport.
 	//
 	// If there is an error, the relayed packet is invalid. Drop the packet
 	// and return an error to be logged. Do _not_ reset the session,
@@ -1747,8 +1837,14 @@ func (b *Broker) handleClientRelayedPacket(
 
 	// Next is given a nil ctx since we're not waiting for any other client to
 	// establish the session.
+	//
+	// Note: DidResetSession is called after Next returns. With concurrent
+	// requests for the same connection ID, it may return the value set by
+	// another request's call to Next. This affects only the logged
+	// server_session_reset value.
 	out, _, err := pendingServerReport.roundTrip.Next(
 		nil, relayedPacketRequest.PacketFromServer)
+	serverSessionReset = pendingServerReport.roundTrip.DidResetSession()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1908,18 +2004,31 @@ type pendingServerReport struct {
 func (b *Broker) initiateRelayedServerReport(
 	serverParams *serverParams,
 	connectionID ID,
-	serverReport *BrokerServerReport) ([]byte, error) {
+	serverReport *BrokerServerReport) ([]byte, bool, error) {
 
 	reportPayload, err := MarshalBrokerServerReport(serverReport)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
 	// Force a new, concurrent session establishment with the server even if
 	// another handshake is already in progess, relayed by some other client.
 	// This ensures clients don't block waiting for other client relays
-	// through other tunnels. The last established session will be retained
-	// for reuse.
+	// through other tunnels.
+	//
+	// The BrokerServerReport is a one-way message, so the session is set as
+	// ready to share when the broker's side of the handshake completes. The
+	// first established session is retained for reuse, and is replaced only
+	// when it is not ready to share, or when the server's root obfuscation
+	// secret differs. See InitiatorRoundTrip.SetShareSessionOptimistically.
+	//
+	// TODO: obfuscate broker/server session packets with a secret that
+	// relaying clients do not have. With a shared session, the session ID
+	// and nonce in each relayed packet are visible to the relaying client,
+	// which has the server's root obfuscation secret from its server entry.
+	// The nonce increases with each report sent using the session, so a
+	// client can observe the number of reports this broker sends to the
+	// server.
 
 	waitToShareSession := false
 
@@ -1929,12 +2038,16 @@ func (b *Broker) initiateRelayedServerReport(
 		waitToShareSession,
 		reportPayload)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
-	relayPacket, _, err := roundTrip.Next(nil, nil)
+	roundTrip.SetShareSessionOptimistically()
+
+	// When the first packet is the request, an existing session is reused
+	// and there is no handshake.
+	relayPacket, isSessionReused, err := roundTrip.Next(nil, nil)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
 	strConnectionID := string(connectionID[:])
@@ -1948,7 +2061,7 @@ func (b *Broker) initiateRelayedServerReport(
 		},
 		time.Duration(b.pendingServerReportsTTL.Load()))
 
-	return relayPacket, nil
+	return relayPacket, isSessionReused, nil
 }
 
 type serverParams struct {
@@ -2033,7 +2146,7 @@ func (b *Broker) validateDestination(
 
 	// For domain fronted cases, since we can't verify the Host header, access
 	// is strictly to limited to targeted clients. Clients should use tactics
-	// to avoid disallowed domain dial address cases, but here the broker
+	// to avoid disallowed fronted destinations, but here the broker
 	// enforces it.
 	//
 	// TODO: this issue could be further mitigated with a server
@@ -2042,7 +2155,9 @@ func (b *Broker) validateDestination(
 
 	// This assumes that any domain dial is for domain fronting.
 	isDomain := net.ParseIP(destHost) == nil
-	if isDomain && !b.config.AllowDomainFrontedDestinations(geoIPData) {
+	allowDomainFronted := b.config.AllowDomainFrontedDestinations != nil &&
+		b.config.AllowDomainFrontedDestinations(geoIPData)
+	if isDomain && !allowDomainFronted {
 		return nil, errors.TraceNew("domain fronted destinations disallowed")
 	}
 
@@ -2053,7 +2168,8 @@ func (b *Broker) validateDestination(
 	// any server entries lacking this capability, but here the broker
 	// enforces it.
 
-	if !serverEntry.IsValidInproxyDialAddress(networkProtocol.String(), destHost, destPortNum) {
+	if !serverEntry.IsValidInproxyDialAddress(
+		networkProtocol.String(), destHost, destPortNum, allowDomainFronted) {
 		return nil, errors.TraceNew("invalid destination address")
 	}
 
@@ -2229,7 +2345,7 @@ type brokerRateLimitParams struct {
 }
 
 func brokerRateLimit(
-	rateLimiters *lrucache.Cache,
+	rateLimiters *lrucache.LRUCache[string, *rate.Limiter],
 	limitIP string,
 	quantity int,
 	interval time.Duration) error {
@@ -2238,19 +2354,45 @@ func brokerRateLimit(
 		return nil
 	}
 
+	// The rate limiter is stored for two intervals and its expiry is renewed,
+	// with a cache write, only once less than one interval remains, so that
+	// it is retained, with its state, until limitIP has been idle for at
+	// least one interval, by when its burst is restored, without a cache
+	// write for every request.
+
 	var rateLimiter *rate.Limiter
 
-	entry, ok := rateLimiters.Get(limitIP)
+	entry, expiration, ok := rateLimiters.GetWithExpiration(limitIP)
 	if ok {
-		rateLimiter = entry.(*rate.Limiter)
+		rateLimiter = entry
+
+		// The rate limit may have changed since the rate limiter was
+		// created, and the rate limiter may be retained indefinitely.
+		// Apply a changed rate limit, retaining the rate limiter's state.
+		limit := rate.Limit(float64(quantity) / interval.Seconds())
+		if rateLimiter.Limit() != limit || rateLimiter.Burst() != quantity {
+			rateLimiter.SetLimit(limit)
+			rateLimiter.SetBurst(quantity)
+		}
 	} else {
+
+		// Not all callers hold a lock, so use Add, which returns the
+		// existing rate limiter when a concurrent call has added one.
+		// Otherwise, each concurrent call would get its own full burst.
 		limit := float64(quantity) / interval.Seconds()
-		rateLimiter = rate.NewLimiter(rate.Limit(limit), quantity)
-		rateLimiters.Set(
-			limitIP, rateLimiter, interval)
+		rateLimiter, _ = rateLimiters.Add(
+			limitIP,
+			rate.NewLimiter(rate.Limit(limit), quantity),
+			2*interval)
 	}
 
-	if !rateLimiter.Allow() {
+	allowed := rateLimiter.Allow()
+
+	if ok && time.Until(expiration) < interval {
+		rateLimiters.Set(limitIP, rateLimiter, 2*interval)
+	}
+
+	if !allowed {
 		return errors.TraceNew("rate exceeded for IP")
 	}
 

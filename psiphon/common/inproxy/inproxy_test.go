@@ -105,11 +105,13 @@ func runTestInproxy(doMustUpgrade bool) error {
 	stunServerAddressSucceeded := func(bool, string) { atomic.AddInt32(&stunServerAddressSucceededCount, 1) }
 	stunServerAddressFailedCount := int32(0)
 	stunServerAddressFailed := func(bool, string) { atomic.AddInt32(&stunServerAddressFailedCount, 1) }
+	var disabledSTUNCallCount atomic.Int32
+	unexpectedSTUNCall := func(bool, string) { disabledSTUNCallCount.Add(1) }
 
 	roundTripperSucceededCount := int32(0)
 	roundTripperSucceded := func(RoundTripper) { atomic.AddInt32(&roundTripperSucceededCount, 1) }
 	roundTripperFailedCount := int32(0)
-	roundTripperFailed := func(RoundTripper) { atomic.AddInt32(&roundTripperFailedCount, 1) }
+	roundTripperFailed := func(RoundTripper, error) { atomic.AddInt32(&roundTripperFailedCount, 1) }
 	noMatch := func(RoundTripper) {}
 
 	// Per-region activity tracking for testing the region activity feature.
@@ -454,6 +456,10 @@ func runTestInproxy(doMustUpgrade bool) error {
 		tacticsNetworkID string) func(_ string, _ bool, _ []byte) bool {
 
 		return func(networkID string, _ bool, tacticsPayload []byte) bool {
+			if len(tacticsPayload) == 0 {
+				return false
+			}
+
 			pendingProxyTacticsCallbacksMutex.Lock()
 			defer pendingProxyTacticsCallbacksMutex.Unlock()
 
@@ -535,12 +541,6 @@ func runTestInproxy(doMustUpgrade bool) error {
 				brokerListener.Addr().String(), "proxy"),
 			brokerClientRoundTripperSucceeded: roundTripperSucceded,
 			brokerClientRoundTripperFailed:    roundTripperFailed,
-
-			// Minimize the delay before proxies reannounce after dial
-			// failures, which may occur.
-			announceDelay:           0,
-			announceMaxBackoffDelay: 0,
-			announceDelayJitter:     0.0,
 		}
 
 		webRTCCoordinator := &testWebRTCDialCoordinator{
@@ -588,8 +588,8 @@ func runTestInproxy(doMustUpgrade bool) error {
 				return currentNetworkCtx
 			},
 
-			GetBrokerClient: func() (*BrokerClient, error) {
-				return brokerClient, nil
+			GetBrokerClient: func(context.Context) (*BrokerClient, func(), error) {
+				return brokerClient, func() {}, nil
 			},
 
 			GetBaseAPIParameters: func(bool) (common.APIParameters, string, error) {
@@ -642,10 +642,18 @@ func runTestInproxy(doMustUpgrade bool) error {
 		if i < sharedProxyLimitsProxyCount {
 			proxyConfig.ProxyLimits = sharedProxyLimits
 		} else {
-			proxyConfig.MaxCommonClients = proxyMaxClients
-			proxyConfig.MaxPersonalClients = proxyMaxClients
-			proxyConfig.LimitUpstreamBytesPerSecond = bytesToSend / targetElapsedSeconds
-			proxyConfig.LimitDownstreamBytesPerSecond = bytesToSend / targetElapsedSeconds
+			proxyConfig.ProxyLimits, err = common.NewProxyLimits(&common.ProxyLimitsConfig{
+				MaxCommonClients:               proxyMaxClients,
+				CommonUpstreamBytesPerSecond:   bytesToSend / targetElapsedSeconds,
+				CommonDownstreamBytesPerSecond: bytesToSend / targetElapsedSeconds,
+
+				MaxPersonalClients:               proxyMaxClients,
+				PersonalUpstreamBytesPerSecond:   bytesToSend / targetElapsedSeconds,
+				PersonalDownstreamBytesPerSecond: bytesToSend / targetElapsedSeconds,
+			})
+			if err != nil {
+				return errors.Trace(err)
+			}
 		}
 
 		proxy, err := NewProxy(proxyConfig)
@@ -714,24 +722,37 @@ func runTestInproxy(doMustUpgrade bool) error {
 			dialCtx, cancelDial := context.WithTimeout(testCtx, 60*time.Second)
 			defer cancelDial()
 
-			conn, err := DialClient(
-				dialCtx,
-				&ClientConfig{
-					Logger:                       testutils.NewTestLoggerWithComponent(name),
-					BaseAPIParameters:            baseAPIParameters,
-					BrokerClient:                 brokerClient,
-					WebRTCDialCoordinator:        webRTCCoordinator,
-					ReliableTransport:            isTCP,
-					DialNetworkProtocol:          networkProtocol,
-					DialAddress:                  addr,
-					PackedDestinationServerEntry: packedDestinationServerEntry,
-					MustUpgrade: func() {
-						close(receivedClientMustUpgrade)
-						cancelDial()
-					},
-				})
-			if err != nil {
-				return errors.Trace(err)
+			clientConfig := &ClientConfig{
+				Logger:                       testutils.NewTestLoggerWithComponent(name),
+				BaseAPIParameters:            baseAPIParameters,
+				BrokerClient:                 brokerClient,
+				WebRTCDialCoordinator:        webRTCCoordinator,
+				ReliableTransport:            isTCP,
+				DialNetworkProtocol:          networkProtocol,
+				DialAddress:                  addr,
+				PackedDestinationServerEntry: packedDestinationServerEntry,
+				MustUpgrade: func() {
+					close(receivedClientMustUpgrade)
+					cancelDial()
+				},
+			}
+
+			// DialClient sends a single offer. Clients may start before all
+			// proxies announce, or while proxies are busy, so redial until
+			// the dial context ends, as Psiphon tunnel establishment does.
+			var conn *ClientConn
+			for {
+				var err error
+				conn, err = DialClient(dialCtx, clientConfig)
+				if err == nil {
+					break
+				}
+				if doMustUpgrade || dialCtx.Err() != nil {
+					return errors.Trace(err)
+				}
+				fmt.Printf("[%s][%s] dial failed, redialing: %v\n",
+					time.Now().UTC().Format(time.RFC3339), name, err)
+				common.SleepWithJitter(dialCtx, 100*time.Millisecond, 0.5)
 			}
 
 			var relayConn net.Conn
@@ -759,6 +780,7 @@ func runTestInproxy(doMustUpgrade bool) error {
 					GetQUICMaxPacketSizeAdjustment(),
 					false,
 					false,
+					"",
 					common.WrapClientSessionCache(tls.NewLRUClientSessionCache(0), ""),
 				)
 				if err != nil {
@@ -1065,6 +1087,14 @@ func runTestInproxy(doMustUpgrade bool) error {
 			return errors.Trace(err)
 		}
 
+		// Exercise host-only client ICE with candidate gathering disabled.
+		if i%2 != 0 {
+			webRTCCoordinator.disableSTUNCandidateGathering = true
+			webRTCCoordinator.disablePortMapping = true
+			webRTCCoordinator.stunServerAddressSucceeded = unexpectedSTUNCall
+			webRTCCoordinator.stunServerAddressFailed = unexpectedSTUNCall
+		}
+
 		// Exercise unreliable data channel framing both with and without
 		// configured traffic shaping.
 		if !isTCP && !useMediaStreams && !isPersonalClient {
@@ -1103,8 +1133,51 @@ func runTestInproxy(doMustUpgrade bool) error {
 
 		logger.WithTrace().Info("DONE DATA TRANSFER")
 
+		if disabledSTUNCallCount.Load() != 0 {
+			return errors.TraceNew("unexpected STUN call with candidate gathering disabled")
+		}
+
 		if hasPendingBrokerServerReports() {
 			return errors.TraceNew("unexpected pending broker server requests")
+		}
+
+		// Check that the broker shares its session with the server, which
+		// was established through the client relays above: a new server
+		// report is sent on the session with no handshake, and the server
+		// accepts the report.
+
+		reportConnectionID, err := MakeID()
+		if err != nil {
+			return errors.Trace(err)
+		}
+
+		reportPacket, isSessionReused, err := broker.initiateRelayedServerReport(
+			&serverParams{
+				sessionPublicKey:             serverPublicKey,
+				sessionRootObfuscationSecret: serverRootObfuscationSecret,
+			},
+			reportConnectionID,
+			&BrokerServerReport{ConnectionID: reportConnectionID})
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if !isSessionReused {
+			return errors.TraceNew("unexpected unshared broker/server session")
+		}
+
+		reportHandled := false
+		responsePacket, err := serverSessions.HandlePacket(
+			logger,
+			reportPacket,
+			reportConnectionID,
+			func(string, ID, bool, common.LogFields) {
+				reportHandled = true
+			})
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if responsePacket != nil || !reportHandled {
+			return errors.TraceNew("unexpected broker/server report outcome")
 		}
 
 		if hasPendingProxyTacticsCallbacks() {
@@ -1260,7 +1333,7 @@ func runHTTPServer(listener net.Listener, broker *Broker) error {
 		Handler:      handler,
 	}
 
-	certificate, privateKey, _, err := common.GenerateWebServerCertificate("www.example.com")
+	certificate, privateKey, _, err := common.GenerateWebServerCertificate("www.example.com", false)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -1382,10 +1455,16 @@ func newQuicEchoServer() (*quicEchoServer, error) {
 		nil,
 		nil,
 		"127.0.0.1:0",
+		nil,
 		true,
 		GetQUICMaxPacketSizeAdjustment(),
 		obfuscationKey,
-		false)
+		nil,
+		nil,
+		false,
+		true,
+		false,
+		nil)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1430,4 +1509,224 @@ func (q *quicEchoServer) Run() {
 			}
 		}(conn)
 	}
+}
+
+// TestProxyWorkerBrokerAcquisition verifies that one proxy announcement
+// worker acquires exactly one broker client and releases it on every exit:
+// a shared precheck, a NoMatch announcement, a local error before any request,
+// a malformed response, and a matched announcement whose answer is sent. In
+// the answer case the lease is held through the announce and answer round
+// trips and released after the answer response, before any data relay. It
+// checks that supervisor timing lookups do not acquire a client and that
+// switching to another candidate at the same broker keeps the announcement
+// pacing.
+func TestProxyWorkerBrokerAcquisition(t *testing.T) {
+	for _, mode := range []string{"precheck", "no-match", "local-error", "malformed", "answer"} {
+		t.Run(mode, func(t *testing.T) {
+			key, err := GenerateSessionPrivateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			publicKey, err := key.GetPublicKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret, err := GenerateRootObfuscationSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessions, err := NewResponderSessions(key, secret, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requests, responses, acquired, released := 0, 0, 0, 0
+			// releasedAtAnswer records the lease state observed by the
+			// broker when the answer request arrives.
+			releasedAtAnswer := -1
+			rt := &proxyAcquisitionTestRoundTripper{sessions: sessions, handle: func(payload []byte) ([]byte, error) {
+				requests++
+				if mode == "answer" && requests == 2 {
+					if _, err := UnmarshalProxyAnswerRequest(payload); err != nil {
+						return nil, err
+					}
+					releasedAtAnswer = released
+					// NoAwaitingClient ends the worker after the
+					// answer without a data relay.
+					return MarshalProxyAnswerResponse(&ProxyAnswerResponse{NoAwaitingClient: true})
+				}
+				request, err := UnmarshalProxyAnnounceRequest(payload)
+				if err != nil {
+					return nil, err
+				}
+				if request.PreCheckTactics != (mode == "precheck") {
+					t.Error("unexpected request type")
+				}
+				if mode == "malformed" {
+					return []byte("invalid response"), nil
+				}
+				if mode == "answer" {
+					// A match with an unusable offer SDP: the proxy's
+					// local WebRTC setup fails and it reports the error
+					// in its answer, which still requires the lease.
+					id, err := MakeID()
+					if err != nil {
+						return nil, err
+					}
+					return MarshalProxyAnnounceResponse(&ProxyAnnounceResponse{
+						ConnectionID:            id,
+						SelectedProtocolVersion: ProtocolVersion1,
+						ClientOfferSDP:          WebRTCSessionDescription{Type: 1, SDP: "invalid"},
+					})
+				}
+				return MarshalProxyAnnounceResponse(&ProxyAnnounceResponse{NoMatch: true})
+			}}
+			coordinator := &testBrokerDialCoordinator{
+				networkID: "TEST", brokerPublicKey: publicKey, brokerRootObfuscationSecret: secret,
+				brokerClientRoundTripper:          rt,
+				brokerClientRoundTripperSucceeded: func(RoundTripper) {},
+				brokerClientRoundTripperFailed:    func(RoundTripper, error) {},
+				brokerClientResponseReceived: func(_ RoundTripper, noMatch bool) {
+					if noMatch {
+						t.Error("unexpected outcome")
+					}
+					responses++
+				},
+			}
+			client, err := NewBrokerClient(coordinator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxyLimits, err := common.NewProxyLimits(
+				&common.ProxyLimitsConfig{MaxCommonClients: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := NewProxy(&ProxyConfig{
+				Logger: testutils.NewTestLoggerWithComponent("acquisition"), ProxyLimits: proxyLimits,
+				GetBrokerClient: func(context.Context) (*BrokerClient, func(), error) {
+					acquired++
+					return client, sync.OnceFunc(func() { released++ }), nil
+				},
+				MakeWebRTCDialCoordinator: func() (WebRTCDialCoordinator, error) { return &testWebRTCDialCoordinator{networkID: "TEST"}, nil },
+				GetAnnounceDelayParameters: func() (time.Duration, time.Duration, float64) {
+					return time.Hour, 0, 0.001
+				},
+				GetBaseAPIParameters: func(bool) (common.APIParameters, string, error) {
+					if mode == "local-error" {
+						return nil, "", fmt.Errorf("local metrics error")
+					}
+					return common.APIParameters{}, "TEST", nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.networkDiscoveryRunOnce, p.networkDiscoveryNetworkID = true, "TEST"
+			// Supervisor timing must neither acquire nor block on a
+			// broker.
+			delay, _, _ := p.getAnnounceDelayParameters()
+			if acquired != 0 {
+				t.Fatal("timing lookup acquired a candidate")
+			}
+			if delay != time.Hour {
+				t.Fatal("timing lookup did not use configured parameters")
+			}
+			tacticsMode := proxyTacticsModeNone
+			if mode == "precheck" {
+				tacticsMode = proxyTacticsModePreCheck
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = p.proxyOneClient(ctx, tacticsMode, nil, false)
+			if (err == nil) != (mode == "precheck") || acquired != 1 || released != 1 {
+				t.Fatalf("incorrect ownership: acquired=%d released=%d err=%v", acquired, released, err)
+			}
+			if mode == "answer" && releasedAtAnswer != 0 {
+				t.Fatalf("lease released before the answer request: released=%d", releasedAtAnswer)
+			}
+			wantRequests := 1
+			if mode == "local-error" {
+				wantRequests = 0
+			}
+			if mode == "answer" {
+				wantRequests = 2
+			}
+			wantResponses := 0
+			if mode == "no-match" || mode == "precheck" {
+				wantResponses = 1
+			}
+			if mode == "answer" {
+				// The announce match is a decoded response; ProxyAnswer
+				// does not notify the coordinator.
+				wantResponses = 1
+			}
+			if requests != wantRequests || responses != wantResponses {
+				t.Fatal("duplicated announcements or incorrect promotion milestone")
+			}
+			if mode == "no-match" {
+				// Another CDN client at the same broker must
+				// not reset pacing.
+				client, err = NewBrokerClient(coordinator)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = p.proxyOneClient(ctx, proxyTacticsModeNone, nil, false)
+				if len(rt.delays) == 0 || acquired != 2 || released != 2 {
+					t.Fatal("candidate change bypassed pacing or lease release")
+				}
+			}
+		})
+	}
+}
+
+// TestProxyRaceUsesCapacityBackedWorkers verifies that only announcement
+// workers backed by proxy capacity acquire broker clients: with two common
+// and one personal slot, exactly three acquisitions start and reconciling
+// again creates no extra worker for a broker race.
+func TestProxyRaceUsesCapacityBackedWorkers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{}, 10)
+	proxyLimits, err := common.NewProxyLimits(
+		&common.ProxyLimitsConfig{MaxCommonClients: 2, MaxPersonalClients: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProxy(&ProxyConfig{
+		Logger: testutils.NewTestLoggerWithComponent("capacity"), ProxyLimits: proxyLimits,
+		MakeWebRTCDialCoordinator: func() (WebRTCDialCoordinator, error) { return &testWebRTCDialCoordinator{networkID: "TEST"}, nil },
+		GetBrokerClient: func(ctx context.Context) (*BrokerClient, func(), error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.networkDiscoveryRunOnce, p.networkDiscoveryNetworkID = true, "TEST"
+	p.reconcile(ctx, p.getProxyLimits())
+	p.reconcile(ctx, p.getProxyLimits())
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			cancel()
+			p.proxySupervisorWaitGroup.Wait()
+			t.Fatal("missing capacity-backed worker")
+		}
+	}
+	p.proxySupervisorMutex.Lock()
+	commonCount, personalCount := p.proxySupervisorCommonState.announcing, p.proxySupervisorPersonalState.announcing
+	p.proxySupervisorMutex.Unlock()
+	if commonCount != 2 || personalCount != 1 {
+		t.Fatal("broker acquisition increased announcement capacity")
+	}
+	select {
+	case <-started:
+		t.Fatal("extra announcement worker created for broker race")
+	default:
+	}
+	cancel()
+	p.proxySupervisorWaitGroup.Wait()
 }

@@ -32,11 +32,6 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 )
 
-const (
-	clientOfferRetryDelay  = 1 * time.Second
-	clientOfferRetryJitter = 0.3
-)
-
 // ClientConn is a network connection to an in-proxy, which is relayed to a
 // Psiphon server destination. Psiphon clients use a ClientConn in place of a
 // physical TCP or UDP socket connection, passing the ClientConn into tunnel
@@ -114,15 +109,20 @@ type ClientConfig struct {
 	// should be stopped and the user should be prompted to upgrade before
 	// restarting the client.
 	//
-	// In Psiphon, MustUpgrade may be ignored when not running in
-	// in-proxy-only personal pairing mode, as other tunnel protocols remain
-	// available.
+	// In Psiphon, enabling either an in-proxy or Light proxy makes this a
+	// controller-wide shutdown signal. A client in common pairing mode with
+	// neither proxy enabled emits no upgrade notice and continues with other
+	// tunnel protocols, or shuts down if its limits allow only in-proxy.
+	// An initial protocol limit phase already in progress may finish its
+	// bounded in-proxy attempts when no alternative remains for a candidate.
 	MustUpgrade func()
 
 	// RejectProxyIP is a callback that is invoked after the WebRTC connection
 	// to the proxy is established, to check if the proxy's IP address should
-	// be rejected. If the callback returns true, the connection will be closed
-	// and the dial will be retried with a different proxy.
+	// be rejected. If the callback returns true, the connection is closed and
+	// the dial fails with "proxy IP rejected". As with any other failed dial,
+	// including no match, the caller may dial again and be matched with a
+	// different proxy.
 	//
 	// This can be used to reject proxies from certain countries or IP ranges.
 	// The callback receives the proxy's remote IP address.
@@ -138,6 +138,11 @@ type ClientConfig struct {
 // specified destination. DialClient first contacts the broker and initiates
 // an in-proxy pairing. config.BrokerClient may be shared by multiple dials,
 // and may have a preexisting connection and session with the broker.
+//
+// DialClient sends at most one client offer to the broker and does not
+// retry. Any failure, including no match, is returned to the caller, which
+// may dial again, subject to its own rate limiting and broker client
+// selection.
 func DialClient(
 	ctx context.Context,
 	config *ClientConfig) (retConn *ClientConn, retErr error) {
@@ -180,10 +185,6 @@ func DialClient(
 	//
 	// - The STUN state used for NAT discovery could be reused for the WebRTC
 	//   dial.
-	//
-	// - A subsequent WebRTC offer setup could be run concurrent with the
-	//   client offer request, in case that request or WebRTC connections
-	//   fails, so that the offer is immediately ready for a retry.
 
 	if config.WebRTCDialCoordinator.DiscoverNAT() {
 
@@ -215,121 +216,32 @@ func DialClient(
 			"duration": duration.String(),
 			"natType":  config.WebRTCDialCoordinator.NATType().String(),
 		}).Info("inproxy-dial: NAT discovery OK")
-		startTime = time.Now()
 	}
 
-	var result *clientWebRTCDialResult
-	var lastErr error
+	// A broker transport failure invokes the BrokerDialCoordinator
+	// BrokerClientRoundTripperFailed callback, and the Psiphon client can
+	// select another broker client on a subsequent dial. Similarly, when
+	// STUN servers fail, WebRTCDialCoordinator STUNServerAddressFailed is
+	// invoked, giving the Psiphon client an opportunity to select new STUN
+	// server parameters -- although, in this failure case, the WebRTC
+	// connection attempt can succeed with other ICE candidates or no ICE
+	// candidates.
 
-	for attempt := 0; ; attempt += 1 {
+	config.Logger.WithTraceFields(common.LogFields{}).Info("inproxy-dial: starting")
 
-		previousAttemptsDuration := time.Since(startTime)
-
+	result, err := dialClientWebRTCConn(ctx, config)
+	if err != nil {
 		config.Logger.WithTraceFields(common.LogFields{
-			"attempt": attempt + 1,
-		}).Info("inproxy-dial: attempt starting")
+			"error": err.Error(),
+		}).Info("inproxy-dial: failed")
+		return nil, errors.Trace(err)
+	}
 
-		// Repeatedly try to establish in-proxy/WebRTC connection until the
-		// dial context is canceled or times out.
-		//
-		// If a broker request fails, the WebRTCDialCoordinator
-		// BrokerClientRoundTripperFailed callback will be invoked, so the
-		// Psiphon client will have an opportunity to select new broker
-		// connection parameters before a retry. Similarly, when STUN servers
-		// fail, WebRTCDialCoordinator STUNServerAddressFailed will be
-		// invoked, giving the Psiphon client an opportunity to select new
-		// STUN server parameter -- although, in this failure case, the
-		// WebRTC connection attempt can succeed with other ICE candidates or
-		// no ICE candidates.
+	config.Logger.WithTraceFields(common.LogFields{}).Info("inproxy-dial: connected")
 
-		err := ctx.Err()
-		if err != nil {
-			if lastErr != nil {
-				err = fmt.Errorf(
-					"%w, attempts: %d, lastErr: %w", err, attempt, lastErr)
-			}
-			config.Logger.WithTraceFields(common.LogFields{
-				"attempt": attempt + 1,
-				"error":   err.Error(),
-			}).Info("inproxy-dial: dial context done")
-			return nil, errors.Trace(err)
-		}
-
-		var retry bool
-		result, retry, err = dialClientWebRTCConn(ctx, config)
-		if err == nil {
-
-			config.Logger.WithTraceFields(common.LogFields{
-				"attempt": attempt + 1,
-			}).Info("inproxy-dial: attempt connected")
-
-			// Check if the proxy IP should be rejected
-			if config.RejectProxyIP != nil && result.conn != nil {
-				proxyIP := result.conn.GetRemoteProxyIP()
-				if proxyIP != nil && config.RejectProxyIP(proxyIP) {
-					config.Logger.WithTraceFields(common.LogFields{
-						"proxy_ip": proxyIP.String(),
-					}).Warning("rejecting proxy due to excluded IP")
-					result.conn.Close()
-					lastErr = errors.TraceNew("proxy IP rejected")
-					// Retry with a different proxy
-					brokerCoordinator := config.BrokerClient.GetBrokerDialCoordinator()
-					common.SleepWithJitter(
-						ctx,
-						common.ValueOrDefault(brokerCoordinator.OfferRetryDelay(), clientOfferRetryDelay),
-						common.ValueOrDefault(brokerCoordinator.OfferRetryJitter(), clientOfferRetryJitter))
-					continue
-				}
-			}
-
-			// Notify that a proxy connection was accepted
-			if config.OnProxyConnected != nil && result.conn != nil {
-				proxyIP := result.conn.GetRemoteProxyIP()
-				if proxyIP != nil {
-					config.OnProxyConnected(proxyIP)
-				}
-			}
-
-			if attempt > 0 {
-				// Record the time elapsed in previous attempts.
-				metrics["inproxy_dial_failed_attempts_duration"] =
-					fmt.Sprintf("%d", previousAttemptsDuration/time.Millisecond)
-				config.Logger.WithTraceFields(
-					common.LogFields{
-						"duration": previousAttemptsDuration.String()}).Info("previous failed attempts")
-			}
-
-			break
-		}
-
-		lastErr = err
-
-		if retry {
-			config.Logger.WithTraceFields(common.LogFields{
-				"attempt": attempt + 1,
-				"error":   err.Error(),
-			}).Info("inproxy-dial: attempt failed (will retry)")
-
-			config.Logger.WithTraceFields(common.LogFields{"error": err}).Warning("dial failed")
-
-			// This delay is intended avoid overloading the broker with
-			// repeated requests. A jitter is applied to mitigate a traffic
-			// fingerprint.
-
-			brokerCoordinator := config.BrokerClient.GetBrokerDialCoordinator()
-			common.SleepWithJitter(
-				ctx,
-				common.ValueOrDefault(brokerCoordinator.OfferRetryDelay(), clientOfferRetryDelay),
-				common.ValueOrDefault(brokerCoordinator.OfferRetryJitter(), clientOfferRetryJitter))
-
-			continue
-		}
-
-		config.Logger.WithTraceFields(common.LogFields{
-			"attempt": attempt + 1,
-			"error":   err.Error(),
-		}).Info("inproxy-dial: attempt failed (no retry)")
-
+	err = checkRemoteProxyIP(config, result.conn.GetRemoteProxyIP())
+	if err != nil {
+		result.conn.Close()
 		return nil, errors.Trace(err)
 	}
 
@@ -343,6 +255,29 @@ func DialClient(
 		metrics:            metrics,
 		initialRelayPacket: result.relayPacket,
 	}, nil
+}
+
+// checkRemoteProxyIP applies the RejectProxyIP and OnProxyConnected callbacks
+// to the IP address of the matched proxy. An error is returned when the proxy
+// is rejected. A proxy with an unknown IP address, nil, is accepted.
+func checkRemoteProxyIP(config *ClientConfig, proxyIP net.IP) error {
+
+	if proxyIP == nil {
+		return nil
+	}
+
+	if config.RejectProxyIP != nil && config.RejectProxyIP(proxyIP) {
+		config.Logger.WithTraceFields(common.LogFields{
+			"proxy_ip": proxyIP.String(),
+		}).Warning("rejecting proxy due to excluded IP")
+		return errors.TraceNew("proxy IP rejected")
+	}
+
+	if config.OnProxyConnected != nil {
+		config.OnProxyConnected(proxyIP)
+	}
+
+	return nil
 }
 
 // GetConnectionID returns the in-proxy connection ID, which the client should
@@ -421,7 +356,7 @@ type clientWebRTCDialResult struct {
 
 func dialClientWebRTCConn(
 	ctx context.Context,
-	config *ClientConfig) (retResult *clientWebRTCDialResult, retRetry bool, retErr error) {
+	config *ClientConfig) (retResult *clientWebRTCDialResult, retErr error) {
 
 	startTime := time.Now()
 	metrics := common.LogFields{}
@@ -431,7 +366,7 @@ func dialClientWebRTCConn(
 	commonCompartmentIDs := brokerCoordinator.CommonCompartmentIDs()
 
 	if len(personalCompartmentIDs) == 0 && len(commonCompartmentIDs) == 0 {
-		return nil, false, errors.TraceNew("no compartment IDs")
+		return nil, errors.TraceNew("no compartment IDs")
 	}
 
 	// In personal pairing mode, RFC 1918/4193 private IP addresses are
@@ -458,12 +393,11 @@ func dialClientWebRTCConn(
 		},
 		hasPersonalCompartmentIDs)
 	if err != nil {
-		duration := time.Since(startTime)
 		config.Logger.WithTraceFields(common.LogFields{
-			"duration": duration.String(),
+			"duration": time.Since(startTime).String(),
 			"error":    err.Error(),
 		}).Info("inproxy-dial: ICE gathering FAILED")
-		return nil, true, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	defer func() {
 		// Cleanup on early return
@@ -486,7 +420,7 @@ func dialClientWebRTCConn(
 
 	packedParams, err := protocol.EncodePackedAPIParameters(apiParams)
 	if err != nil {
-		return nil, false, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	// Here, WebRTCDialCoordinator.NATType may be populated from discovery, or
@@ -525,20 +459,19 @@ func dialClientWebRTCConn(
 		},
 		hasPersonalCompartmentIDs)
 	if err != nil {
-		duration = time.Since(startTime)
 		config.Logger.WithTraceFields(common.LogFields{
-			"duration": duration.String(),
+			"duration": time.Since(startTime).String(),
 			"error":    err.Error(),
 		}).Info("inproxy-dial: broker offer FAILED")
-		return nil, false, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	duration = time.Since(startTime)
 	metrics["inproxy_dial_broker_offer_duration"] = fmt.Sprintf("%d", duration/time.Millisecond)
 
 	// MustUpgrade has precedence over other cases to ensure the callback is
-	// invoked. No retry when rate/entry limited or must upgrade; do retry on
-	// no-match, as a match may soon appear.
+	// invoked. Limited has precedence over NoMatch, matching the
+	// retryableNoMatch signal derived in BrokerClient.ClientOffer.
 
 	if offerResponse.MustUpgrade {
 
@@ -549,7 +482,7 @@ func dialClientWebRTCConn(
 		if config.MustUpgrade != nil {
 			config.MustUpgrade()
 		}
-		return nil, false, errors.TraceNew("must upgrade")
+		return nil, errors.TraceNew("must upgrade")
 
 	} else if offerResponse.Limited {
 
@@ -564,7 +497,7 @@ func dialClientWebRTCConn(
 			"duration": duration.String(),
 		}).Info("inproxy-dial: broker offer LIMITED")
 
-		return nil, false, errors.TraceNew("limited")
+		return nil, errors.TraceNew("limited")
 
 	} else if offerResponse.NoMatch {
 
@@ -572,7 +505,7 @@ func dialClientWebRTCConn(
 			"duration": duration.String(),
 		}).Info("inproxy-dial: broker offer NO_MATCH")
 
-		return nil, true, errors.TraceNew("no match")
+		return nil, errors.TraceNew("no match")
 	}
 
 	config.Logger.WithTraceFields(common.LogFields{
@@ -584,7 +517,7 @@ func dialClientWebRTCConn(
 		(useMediaStreams &&
 			offerResponse.SelectedProtocolVersion < ProtocolVersion2) ||
 		offerResponse.SelectedProtocolVersion > LatestProtocolVersion {
-		return nil, false, errors.Tracef(
+		return nil, errors.Tracef(
 			"Unsupported protocol version: %d",
 			offerResponse.SelectedProtocolVersion)
 	}
@@ -597,7 +530,7 @@ func dialClientWebRTCConn(
 		config.Logger.WithTraceFields(common.LogFields{
 			"error": err.Error(),
 		}).Info("inproxy-dial: SetRemoteSDP FAILED")
-		return nil, true, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	awaitReadyToProxyTimeout := common.ValueOrDefault(
@@ -609,13 +542,12 @@ func dialClientWebRTCConn(
 
 	err = webRTCConn.AwaitReadyToProxy(awaitReadyToProxyCtx, offerResponse.ConnectionID)
 	if err != nil {
-		duration = time.Since(startTime)
 		config.Logger.WithTraceFields(common.LogFields{
-			"duration": duration.String(),
+			"duration": time.Since(startTime).String(),
 			"timeout":  awaitReadyToProxyTimeout.String(),
 			"error":    err.Error(),
 		}).Info("inproxy-dial: WebRTC connect FAILED")
-		return nil, true, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	duration = time.Since(startTime)
@@ -628,7 +560,7 @@ func dialClientWebRTCConn(
 		connectionID: offerResponse.ConnectionID,
 		relayPacket:  offerResponse.RelayPacketToServer,
 		metrics:      metrics,
-	}, false, nil
+	}, nil
 }
 
 // GetMetrics implements the common.MetricsSource interface.

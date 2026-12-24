@@ -73,6 +73,7 @@ func NewBlocklist(filename string) (*Blocklist, error) {
 	blocklist := &Blocklist{}
 
 	blocklist.ReloadableFile = common.NewReloadableFile(
+		"blocklist",
 		filename,
 		false,
 		func(_ []byte, _ time.Time) error {
@@ -88,7 +89,7 @@ func NewBlocklist(filename string) (*Blocklist, error) {
 			return nil
 		})
 
-	_, err := blocklist.Reload()
+	err := blocklist.Reload().Err()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -135,7 +136,7 @@ func (b *Blocklist) LookupDomain(domain string) []BlocklistTag {
 		return nil
 	}
 
-	domain = normalizeHostAddress(domain)
+	domain = common.NormalizeHostAddress(domain)
 
 	tags, ok := b.data.Load().(*blocklistData).lookupDomain[domain]
 	if !ok {
@@ -210,7 +211,7 @@ func loadBlocklistFromFile(filename string) (*blocklistData, error) {
 				return nil, errors.Tracef("invalid domain name: %s", record[0])
 			}
 
-			key := normalizeHostAddress(record[0])
+			key := common.NormalizeHostAddress(record[0])
 
 			tags := data.lookupDomain[key]
 

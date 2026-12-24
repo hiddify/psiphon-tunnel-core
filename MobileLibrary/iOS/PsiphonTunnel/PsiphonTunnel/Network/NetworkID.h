@@ -29,10 +29,22 @@ NS_ASSUME_NONNULL_BEGIN
 ///
 /// See network ID requirements here:
 /// https://godoc.org/github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon#NetworkIDGetter
-/// @param reachability ReachabilityProtocol implementer used to determine active interface on iOS >=12 when
-/// currentNetworkStatus is NetworkReachabilityReachableViaWired.
-/// @param currentNetworkStatus Used to determine network ID and, on iOS <12, to determine the active interface when
-/// currentNetworkStatus is NetworkReachabilityReachableViaWired.
+///
+/// All interface-address-based network IDs use the interface's IPv4 address if it has a usable one, e.g.
+/// "WIFI-192.0.2.1", and otherwise only the first 32 bits of one of its unique local or global IPv6 addresses,
+/// e.g. "WIFI-fd12:3456::/32"; see NetworkInterfaceSelectAddress. If no address qualifies, the network ID
+/// contains only the network type.
+///
+/// On iOS >=12 the network type and the active interface name are both taken from one read of the reachability
+/// object's DefaultRouteMonitor path state, so that during a handoff the type of one network is not paired with the
+/// interface of another. The interface's address is read afterwards, so it may have changed or be missing by then.
+/// Unless the VPN check returns "VPN" first, a path state whose status is not reachable gives "UNKNOWN".
+///
+/// @param reachability DefaultRouteMonitor, on iOS >=12, whose path state determines the network type and the
+/// active interface name.
+/// @param currentNetworkStatus Used only on iOS <12, or when the reachability object has no path state, to determine
+/// the network type and, on iOS <12, the active interface. With no path state on iOS >=12, an address-based network
+/// type gives only the bare type, with a warning.
 /// @param tunnelWholeDevice False if library is used in non-VPN mode, true otherwise.
 /// @param outWarn If non-nil, then a non-fatal error occurred while determining the network ID and a valid network ID will still be returned.
 + (NSString *)getNetworkIDWithReachability:(id<ReachabilityProtocol>)reachability

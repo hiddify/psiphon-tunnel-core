@@ -22,6 +22,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"net"
 	"regexp"
 	"strconv"
@@ -41,8 +42,10 @@ import (
 )
 
 const (
-	MAX_API_PARAM_ARRAY_ENTRIES = 256
-	PADDING_MAX_BYTES           = 16 * 1024
+	MAX_API_PARAM_ARRAY_ENTRIES       = 256
+	MAX_API_PARAM_STRING_LENGTH       = 1024
+	MAX_API_PARAM_STRING_ARRAY_LENGTH = 8 * 1024
+	PADDING_MAX_BYTES                 = 16 * 1024
 
 	PERSISTENT_STATS_MAX_LOGS_PER_TUNNEL         = 1024
 	PERSISTENT_STATS_MAX_DROPPED_LOGS_PER_TUNNEL = 16
@@ -176,6 +179,7 @@ var handshakeRequestParams = append(
 			{"missing_server_entry_signature", isBase64String, requestParamOptional},
 			{"missing_server_entry_provider_id", isBase64String, requestParamOptional},
 			{"enable_proxy_protocol_headers", isBooleanFlag, requestParamOptional | requestParamNotLogged},
+			{"light_proxy_id", isUnpaddedBase64String, requestParamOptional | requestParamNotLogged},
 		},
 		baseAndDialParams...),
 	tacticsParams...)
@@ -266,6 +270,32 @@ func handshakeAPIRequestHandler(
 		return nil, errors.Trace(err)
 	}
 
+	// Check the client's expected proxy ID against the verified proxy report.
+	if protocol.TunnelProtocolUsesLight(sshClient.tunnelProtocol) {
+		expectedProxyIDString, err := getStringRequestParam(params, "light_proxy_id")
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		expectedProxyID, err := inproxy.IDFromString(expectedProxyIDString)
+		if err != nil {
+			return nil, errors.TraceMsg(err, "invalid Light proxy ID")
+		}
+		if !expectedProxyID.Equal(sshClient.lightProxyID) {
+			return nil, errors.TraceNew("Light proxy ID mismatch")
+		}
+	} else {
+		// Reject a Light client that reaches a non-Light listener. A Light
+		// proxy could relay the client's SSH stream there to skip the proxy
+		// report check and have the server use the proxy's GeoIP data.
+		relayProtocol, err := getStringRequestParam(params, "relay_protocol")
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if protocol.TunnelProtocolUsesLight(relayProtocol) {
+			return nil, errors.TraceNew("unexpected Light relay protocol")
+		}
+	}
+
 	sponsorID, _ := getStringRequestParam(params, "sponsor_id")
 	clientVersion, _ := getStringRequestParam(params, "client_version")
 	clientPlatform, _ := getStringRequestParam(params, "client_platform")
@@ -308,6 +338,15 @@ func handshakeAPIRequestHandler(
 	splitTunnelOwnRegion, _ := getBoolStringRequestParam(params, "split_tunnel")
 	splitTunnelOtherRegions, _ := getStringArrayRequestParam(params, "split_tunnel_regions")
 
+	// Limitation: split tunneling is disabled for Light tunnels. See the
+	// split-tunnel TODO in protocolSelectionConstraints.serverSupportedProtocols
+	// in psiphon/controller.go.
+	if protocol.TunnelProtocolUsesLight(sshClient.tunnelProtocol) &&
+		(splitTunnelOwnRegion || len(splitTunnelOtherRegions) > 0) {
+
+		return nil, errors.TraceNew("split tunnel is not supported with Light tunnels")
+	}
+
 	ownRegion := ""
 	if splitTunnelOwnRegion {
 		ownRegion = clientGeoIPData.Country
@@ -334,10 +373,20 @@ func handshakeAPIRequestHandler(
 		responseMarshaler = protocol.CBOREncoding.Marshal
 	}
 
-	tacticsPayload, err := support.TacticsServer.GetTacticsPayload(
-		common.GeoIPData(clientGeoIPData), params, compressTactics)
-	if err != nil {
-		return nil, errors.Trace(err)
+	// Omit client region and tactics updates when the original client IP
+	// reported by the Light proxy is untrusted. Tactics are selected by client
+	// GeoIP, and the server has no trusted GeoIP for this client.
+	//
+	// As a result, these handshakes do not extend the TTL of the client's
+	// stored tactics, and a client that connects only through untrusted Light
+	// proxies relies on untunneled tactics requests.
+	var tacticsPayload *tactics.Payload
+	if !sshClient.isUntrustedClientGeoIP {
+		tacticsPayload, err = support.TacticsServer.GetTacticsPayload(
+			common.GeoIPData(clientGeoIPData), params, compressTactics)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
 	}
 
 	var newTacticsTag string
@@ -382,14 +431,14 @@ func handshakeAPIRequestHandler(
 	// log is mostly redundant and set to debug level.
 
 	if IsLogLevelDebug() {
-		logFields := getRequestLogFields(
+		logFields := sshClient.addUntrustedClientGeoIPLogFields(getRequestLogFields(
 			"",
 			"",
 			sshClient.sessionID,
 			clientGeoIPData,
 			handshakeStateInfo.authorizedAccessTypes,
 			params,
-			handshakeRequestParams)
+			handshakeRequestParams))
 		log.WithTraceFields(logFields).Debug("handshake")
 	}
 
@@ -398,10 +447,11 @@ func handshakeAPIRequestHandler(
 	// TODO: as a future enhancement, use the packed, CBOR encoding --
 	// protocol.EncodePackedServerEntryFields -- for server entries.
 
-	// Discover new servers
+	// Discover new servers. Skip IP-based discovery when the original client IP
+	// reported by the Light proxy is untrusted.
 
 	var encodedServerList []string
-	if !sshClient.getDisableDiscovery() {
+	if !sshClient.isUntrustedClientGeoIP && !sshClient.getDisableDiscovery() {
 
 		encodedServerList = support.discovery.DiscoverServers(
 			net.ParseIP(sshClient.getClientIP()))
@@ -468,6 +518,12 @@ func handshakeAPIRequestHandler(
 		clientAddress = net.JoinHostPort(sshClient.getClientIP(), "0")
 	}
 
+	clientRegion := clientGeoIPData.Country
+	if sshClient.isUntrustedClientGeoIP {
+		clientRegion = ""
+		clientAddress = ""
+	}
+
 	var marshaledTacticsPayload []byte
 	if tacticsPayload != nil {
 		marshaledTacticsPayload, err = responseMarshaler(tacticsPayload)
@@ -480,7 +536,7 @@ func handshakeAPIRequestHandler(
 		Homepages:                homepages,
 		UpgradeClientVersion:     db.GetUpgradeClientVersion(clientVersion, normalizedPlatform),
 		EncodedServerList:        encodedServerList,
-		ClientRegion:             clientGeoIPData.Country,
+		ClientRegion:             clientRegion,
 		ClientAddress:            clientAddress,
 		ServerTimestamp:          common.GetCurrentTimestamp(),
 		ActiveAuthorizationIDs:   handshakeStateInfo.activeAuthorizationIDs,
@@ -568,7 +624,7 @@ func getProxyProtocolHeaderConfig(
 	for _, target := range targets {
 		normalizedTargets = append(
 			normalizedTargets,
-			normalizeHostAddress(target))
+			common.NormalizeHostAddress(target))
 	}
 
 	return &proxyProtocolHeaderConfig{
@@ -576,20 +632,6 @@ func getProxyProtocolHeaderConfig(
 		customTLV:                  customTLV,
 		targetDestinationAddresses: common.NewStringLookup(normalizedTargets),
 	}
-}
-
-func normalizeHostAddress(target string) string {
-
-	// Normalize IP address representation.
-	ip := net.ParseIP(target)
-	if ip != nil {
-		return ip.String()
-	}
-
-	// Normalize domain case and remove any trailing .
-	target = strings.TrimSuffix(target, ".")
-	target = strings.ToLower(target)
-	return target
 }
 
 func doHandshakeInproxyBrokerRelay(
@@ -707,13 +749,18 @@ var uniqueUserParams = append(
 var connectedRequestParams = append(
 	[]requestParamSpec{
 		{"establishment_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_id", isAnyString, requestParamOptional},
-		{"light_proxy_entry_tracker", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_dial_IPv4", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_dial_IPv6", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_dial_failed", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_dial_canceled", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"light_proxy_client_events", isClientEvent, requestParamOptional | requestParamArray | requestParamNotLogged}},
+		{"upstream_bytes_fragmented", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"upstream_min_bytes_written", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"upstream_max_bytes_written", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"upstream_min_delayed", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"upstream_max_delayed", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_id", isAnyString, requestParamOptional},
+		{"light_fallback_proxy_entry_tracker", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_dial_IPv4", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_dial_IPv6", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_dial_failed", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_dial_canceled", isIntString, requestParamOptional | requestParamLogStringAsInt},
+		{"light_fallback_proxy_client_events", isClientEvent, requestParamOptional | requestParamArray | requestParamNotLogged}},
 	uniqueUserParams...)
 
 // updateOnConnectedParamNames are connected request parameters which are
@@ -726,12 +773,12 @@ var updateOnConnectedParamNames = append(
 	[]string{
 		"last_connected",
 		"establishment_duration",
-		"light_proxy_id",
-		"light_proxy_entry_tracker",
-		"light_proxy_dial_IPv4",
-		"light_proxy_dial_IPv6",
-		"light_proxy_dial_failed",
-		"light_proxy_dial_canceled",
+		"light_fallback_proxy_id",
+		"light_fallback_proxy_entry_tracker",
+		"light_fallback_proxy_dial_IPv4",
+		"light_fallback_proxy_dial_IPv6",
+		"light_fallback_proxy_dial_failed",
+		"light_fallback_proxy_dial_canceled",
 	},
 	fragmentor.GetUpstreamMetricsNames()...)
 
@@ -746,12 +793,14 @@ func connectedAPIRequestHandler(
 	sshClient *sshClient,
 	params common.APIParameters) ([]byte, error) {
 
+	renameLegacyLightFallbackParams(params)
+
 	err := validateRequestParams(params, connectedRequestParams)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
-	lightProxyClientEvents, _ := getStringArrayRequestParam(params, "light_proxy_client_events")
+	lightFallbackProxyClientEvents, _ := getStringArrayRequestParam(params, "light_fallback_proxy_client_events")
 
 	connectedRequestTime := time.Now().UTC()
 	connectedTime := connectedRequestTime.Truncate(time.Hour)
@@ -771,12 +820,12 @@ func connectedAPIRequestHandler(
 	// tunnel. Prepend the events in case a later status batch arrived first,
 	// keeping both the event order and the earliest events when the report
 	// limit is reached.
-	if len(lightProxyClientEvents) > 0 {
-		count := min(len(lightProxyClientEvents), CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL)
+	if len(lightFallbackProxyClientEvents) > 0 {
+		count := min(len(lightFallbackProxyClientEvents), CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL)
 		remaining := CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL - count
-		sshClient.lightProxyClientEvents = append(
-			lightProxyClientEvents[:count:count],
-			sshClient.lightProxyClientEvents[:min(len(sshClient.lightProxyClientEvents), remaining)]...)
+		sshClient.lightFallbackProxyClientEvents = append(
+			lightFallbackProxyClientEvents[:count:count],
+			sshClient.lightFallbackProxyClientEvents[:min(len(sshClient.lightFallbackProxyClientEvents), remaining)]...)
 	}
 
 	authorizedAccessTypes := sshClient.handshakeState.authorizedAccessTypes
@@ -859,14 +908,14 @@ func connectedAPIRequestHandler(
 
 	if logUniqueUser {
 		log.LogRawFieldsWithTimestamp(
-			getRequestLogFields(
+			sshClient.addUntrustedClientGeoIPLogFields(getRequestLogFields(
 				"unique_user",
 				"",
 				sshClient.sessionID,
 				sshClient.getClientGeoIPData(),
 				authorizedAccessTypes,
 				params,
-				uniqueUserParams))
+				uniqueUserParams)))
 	}
 
 	pad_response, _ := getPaddingSizeRequestParam(params, "pad_response")
@@ -884,11 +933,31 @@ func connectedAPIRequestHandler(
 	return responsePayload, nil
 }
 
+// renameLegacyLightFallbackParams renames legacy light_proxy_* parameters to
+// light_fallback_proxy_* in connected requests and status payloads.
+// Do not apply it to failed-tunnel records, where light_proxy_id identifies
+// a Light tunnel proxy.
+func renameLegacyLightFallbackParams(params common.APIParameters) {
+	for _, suffix := range []string{
+		"id", "entry_tracker", "dial_IPv4", "dial_IPv6",
+		"dial_failed", "dial_canceled", "client_events",
+	} {
+		oldName := "light_proxy_" + suffix
+		newName := "light_fallback_proxy_" + suffix
+		if value, ok := params[oldName]; ok {
+			if _, ok := params[newName]; !ok {
+				params[newName] = value
+			}
+			delete(params, oldName)
+		}
+	}
+}
+
 var statusRequestParams = baseParams
 
 var statusRequestPayloadParams = []requestParamSpec{
 	{"client_events", isClientEvent, requestParamOptional | requestParamArray | requestParamNotLogged},
-	{"light_proxy_client_events", isClientEvent, requestParamOptional | requestParamArray | requestParamNotLogged},
+	{"light_fallback_proxy_client_events", isClientEvent, requestParamOptional | requestParamArray | requestParamNotLogged},
 }
 
 var remoteServerListStatParams = append(
@@ -905,7 +974,7 @@ var remoteServerListStatParams = append(
 		{"fronting_provider_id", isAnyString, requestParamOptional},
 		{"meek_dial_address", isDialAddress, requestParamOptional},
 		{"meek_resolved_ip_address", isIPAddress, requestParamOptional},
-		{"meek_sni_server_name", isDomain, requestParamOptional},
+		{"meek_sni_server_name", isAnyString, requestParamOptional},
 		{"meek_host_header", isHostHeader, requestParamOptional},
 		{"meek_transformed_host_name", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 		{"user_agent", isAnyString, requestParamOptional},
@@ -945,7 +1014,8 @@ var failedTunnelStatParams = append(
 		{"liveness_test_received_downstream_bytes", isIntString, requestParamOptional | requestParamLogStringAsInt},
 		{"bytes_up", isIntString, requestParamOptional | requestParamLogStringAsInt},
 		{"bytes_down", isIntString, requestParamOptional | requestParamLogStringAsInt},
-		{"tunnel_error", isAnyString, 0}},
+		{"tunnel_error", isAnyString, 0},
+		{"light_proxy_id", isUnpaddedBase64String, requestParamOptional}},
 	baseAndDialParams...)
 
 // statusAPIRequestHandler implements the "status" API request.
@@ -973,13 +1043,15 @@ func statusAPIRequestHandler(
 		return nil, errors.Trace(err)
 	}
 
+	renameLegacyLightFallbackParams(statusData)
+
 	err = validateRequestParams(statusData, statusRequestPayloadParams)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
 	clientEvents, _ := getStringArrayRequestParam(statusData, "client_events")
-	lightProxyClientEvents, _ := getStringArrayRequestParam(statusData, "light_proxy_client_events")
+	lightFallbackProxyClientEvents, _ := getStringArrayRequestParam(statusData, "light_fallback_proxy_client_events")
 
 	// Logs are queued until the input is fully validated. Otherwise, stats
 	// could be double counted if the client has a bug in its request
@@ -1034,14 +1106,14 @@ func statusAPIRequestHandler(
 				continue
 			}
 
-			remoteServerListFields := getRequestLogFields(
+			remoteServerListFields := sshClient.addUntrustedClientGeoIPLogFields(getRequestLogFields(
 				"remote_server_list",
 				"",
 				"", // Use the session_id the client recorded with the event
 				sshClient.getClientGeoIPData(),
 				authorizedAccessTypes,
 				remoteServerListStat,
-				remoteServerListStatParams)
+				remoteServerListStatParams))
 
 			logQueue = append(logQueue, remoteServerListFields)
 		}
@@ -1086,14 +1158,14 @@ func statusAPIRequestHandler(
 				continue
 			}
 
-			failedTunnelFields := getRequestLogFields(
+			failedTunnelFields := sshClient.addUntrustedClientGeoIPLogFields(getRequestLogFields(
 				"failed_tunnel",
 				"",
 				"", // Use the session_id the client recorded with the event
 				sshClient.getClientGeoIPData(),
 				authorizedAccessTypes,
 				failedTunnelStat,
-				failedTunnelStatParams)
+				failedTunnelStatParams))
 
 			// Return a list of servers, identified by server entry tag, that are
 			// invalid and presumed to be deleted. This information is used by clients
@@ -1177,16 +1249,16 @@ func statusAPIRequestHandler(
 		sshClient.Unlock()
 	}
 
-	if droppedLogCount > 0 || len(clientEvents) > 0 || len(lightProxyClientEvents) > 0 {
+	if droppedLogCount > 0 || len(clientEvents) > 0 || len(lightFallbackProxyClientEvents) > 0 {
 		sshClient.Lock()
 		sshClient.persistentStatsDroppedLogCount += droppedLogCount
 		remaining := max(0, CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL-len(sshClient.clientEvents))
 		sshClient.clientEvents = append(
 			sshClient.clientEvents, clientEvents[:min(len(clientEvents), remaining)]...)
-		remaining = max(0, CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL-len(sshClient.lightProxyClientEvents))
-		sshClient.lightProxyClientEvents = append(
-			sshClient.lightProxyClientEvents,
-			lightProxyClientEvents[:min(len(lightProxyClientEvents), remaining)]...)
+		remaining = max(0, CLIENT_EVENTS_MAX_COUNT_PER_TUNNEL-len(sshClient.lightFallbackProxyClientEvents))
+		sshClient.lightFallbackProxyClientEvents = append(
+			sshClient.lightFallbackProxyClientEvents,
+			lightFallbackProxyClientEvents[:min(len(lightFallbackProxyClientEvents), remaining)]...)
 		sshClient.Unlock()
 	}
 
@@ -1279,11 +1351,17 @@ func dslAPIRequestHandler(
 		return nil, errors.TraceNew("too many DSL requests")
 	}
 
+	clientIP := sshClient.getClientIP()
+	if sshClient.isUntrustedClientGeoIP {
+		// The original client IP is untrusted.
+		clientIP = "0.0.0.0"
+	}
+
 	responsePayload, err := dslHandleRequest(
 		sshClient.runCtx,
 		support,
 		nil, // no extendTimeout
-		sshClient.getClientIP(),
+		clientIP,
 		common.GeoIPData(sshClient.getClientGeoIPData()),
 		true, // client request is tunneled
 		requestPayload)
@@ -1329,7 +1407,9 @@ var inproxyBrokerRequestParams = append(
 	append(
 		[]requestParamSpec{
 			{"session_id", isHexDigits, 0},
-			{"fronting_provider_id", isAnyString, requestParamOptional}},
+			{"fronting_provider_id", isAnyString, requestParamOptional},
+			{"inproxy_broker_is_replay", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+			{"inproxy_broker_candidate_number", isIntString, requestParamOptional | requestParamLogStringAsInt}},
 		tacticsParams...),
 	baseParams...)
 
@@ -1357,6 +1437,16 @@ func getInproxyBrokerAPIParameterLogFieldFormatter() common.APIParameterLogField
 }
 
 func getInproxyBrokerServerReportParameterLogFieldFormatter() common.APIParameterLogFieldFormatter {
+	// Broker replay and candidate metrics belong in broker request logs,
+	// not in each tunnel's copy of the proxy metrics. Build the field list
+	// once without modifying the request specs used by the broker.
+	reportParams := make([]requestParamSpec, 0, len(inproxyBrokerRequestParams))
+	for _, spec := range inproxyBrokerRequestParams {
+		if spec.name == "inproxy_broker_is_replay" || spec.name == "inproxy_broker_candidate_number" {
+			continue
+		}
+		reportParams = append(reportParams, spec)
+	}
 
 	return func(prefix string, _ common.GeoIPData, params common.APIParameters) common.LogFields {
 
@@ -1367,7 +1457,7 @@ func getInproxyBrokerServerReportParameterLogFieldFormatter() common.APIParamete
 			GeoIPData{}, // Proxy GeoIP data is added in sshClient.logTunnel
 			nil,
 			params,
-			inproxyBrokerRequestParams)
+			reportParams)
 
 		return common.LogFields(logFields)
 	}
@@ -1417,6 +1507,8 @@ var sessionBaseParams = append(
 // as GeoIP fields and authorized_access_types, are not accepted from clients
 // and are populated by the server; other fields, such as last_connected, are
 // only sent by the client for certain API requests.
+//
+// Returned strings and string arrays use the same size limits as log fields.
 //
 // Overall request size is not checked here; packedParams is already
 // deserialized, and the caller's transport is expected to enforce a
@@ -1500,7 +1592,7 @@ var baseDialParams = []requestParamSpec{
 	{"fronting_provider_id", isAnyString, requestParamOptional},
 	{"meek_dial_address", isDialAddress, requestParamOptional | requestParamLogOnlyForFrontedMeekOrConjure},
 	{"meek_resolved_ip_address", isIPAddress, requestParamOptional | requestParamLogOnlyForFrontedMeekOrConjure},
-	{"meek_sni_server_name", isDomain, requestParamOptional},
+	{"meek_sni_server_name", isAnyString, requestParamOptional},
 	{"meek_host_header", isHostHeader, requestParamOptional | requestParamNotLoggedForUnfrontedMeekNonTransformedHeader},
 	{"meek_transformed_host_name", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"user_agent", isAnyString, requestParamOptional},
@@ -1542,7 +1634,7 @@ var baseDialParams = []requestParamSpec{
 	{"conjure_stun", isAnyString, requestParamOptional},
 	{"conjure_empty_packet", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"conjure_network", isAnyString, requestParamOptional},
-	{"conjure_port_number", isAnyString, requestParamOptional},
+	{"conjure_port_number", isIntString, requestParamOptional},
 	{"split_tunnel", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"split_tunnel_regions", isRegionCode, requestParamOptional | requestParamArray},
 	{"dns_preresolved", isAnyString, requestParamOptional},
@@ -1558,7 +1650,7 @@ var baseDialParams = []requestParamSpec{
 	{"shadowsocks_prefix", isAnyString, requestParamOptional},
 	{"tls_fragmented", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"tls_padding", isIntString, requestParamOptional | requestParamLogStringAsInt},
-	{"tls_ossh_sni_server_name", isDomain, requestParamOptional},
+	{"tls_ossh_sni_server_name", isAnyString, requestParamOptional},
 	{"tls_ossh_transformed_host_name", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"steering_ip", isIPAddress, requestParamOptional | requestParamLogOnlyForFrontedMeekOrConjure},
 	{"tls_sent_ticket", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
@@ -1571,7 +1663,26 @@ var baseDialParams = []requestParamSpec{
 	{"unique_candidate_estimate", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"candidates_moved_to_front", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"first_fronted_meek_candidate", isIntString, requestParamOptional | requestParamLogStringAsInt},
-	{"tunnel_personal_light_proxy_id", isAnyString, requestParamOptional},
+	{"light_sni", isAnyString, requestParamOptional},
+	{"light_tls_profile", isAnyString, requestParamOptional},
+	{"light_tls_fragmented", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_tls_padding", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"light_quic_version", isAnyString, requestParamOptional},
+	{"light_quic_disable_client_path_mtu_discovery", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_seed_transform", isAnyString, requestParamOptional},
+	{"light_egress_sni", isAnyString, requestParamOptional},
+	{"light_egress_tls_profile", isAnyString, requestParamOptional},
+	{"light_egress_quic_version", isAnyString, requestParamOptional},
+	{"light_tcp_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"light_tls_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"light_quic_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"light_dial_is_IPv6", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_dial_port_number", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"light_tls_sent_ticket", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_tls_did_resume", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_quic_sent_ticket", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_quic_did_resume", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"light_proxy_entry_tracker", isIntString, requestParamOptional | requestParamLogStringAsInt},
 }
 
 var inproxyDialParams = []requestParamSpec{
@@ -1606,7 +1717,7 @@ var inproxyDialParams = []requestParamSpec{
 	{"inproxy_webrtc_dns_preresolved", isAnyString, requestParamOptional},
 	{"inproxy_webrtc_dns_preferred", isAnyString, requestParamOptional},
 	{"inproxy_webrtc_dns_transform", isAnyString, requestParamOptional},
-	{"inproxy_broker_dns_qname_random_casing", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"inproxy_webrtc_dns_qname_random_casing", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"inproxy_webrtc_dns_qname_must_match", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"inproxy_webrtc_dns_qname_mismatches", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_webrtc_dns_attempt", isIntString, requestParamOptional | requestParamLogStringAsInt},
@@ -1628,12 +1739,15 @@ var inproxyDialParams = []requestParamSpec{
 	{"inproxy_webrtc_remote_ice_candidate_type", isAnyString, requestParamOptional},
 	{"inproxy_webrtc_remote_ice_candidate_is_IPv6", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"inproxy_webrtc_remote_ice_candidate_port", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"inproxy_dial_broker_client_acquire_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_dial_nat_discovery_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
-	{"inproxy_dial_failed_attempts_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_dial_webrtc_ice_gathering_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_dial_broker_offer_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_dial_webrtc_connection_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_broker_is_reuse", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
+	{"inproxy_broker_candidate_number", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"inproxy_broker_transport_dial_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
+	{"inproxy_broker_session_handshake_duration", isIntString, requestParamOptional | requestParamLogStringAsInt},
 	{"inproxy_webrtc_use_media_streams", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 }
 
@@ -1722,7 +1836,8 @@ func validateStringRequestParam(
 		return errors.Tracef("unexpected string param type: %s", expectedParam.name)
 	}
 	if !expectedParam.validator(strValue) {
-		return errors.Tracef("invalid param: %s: %s", expectedParam.name, strValue)
+		return errors.Tracef("invalid param: %s: %s", expectedParam.name,
+			common.TruncateUTF8String(strValue, MAX_API_PARAM_STRING_LENGTH))
 	}
 	return nil
 }
@@ -1914,8 +2029,10 @@ func getRequestLogFields(
 					logFields[name] = intValue
 
 				} else if expectedParam.flags&requestParamLogStringAsFloat != 0 {
-					floatValue, _ := strconv.ParseFloat(strValue, 64)
-					logFields[name] = floatValue
+					floatValue, err := strconv.ParseFloat(strValue, 64)
+					if err == nil && !math.IsNaN(floatValue) && !math.IsInf(floatValue, 0) {
+						logFields[name] = floatValue
+					}
 
 				} else if expectedParam.flags&requestParamLogStringLengthAsInt != 0 {
 					logFields[name] = len(strValue)
@@ -1935,53 +2052,133 @@ func getRequestLogFields(
 				}
 			}
 
+		case []map[string]interface{}:
+			// Packed speed test samples are unpacked to this type; see
+			// protocol.unpackSliceOfJSONCompatibleMaps. Any other parameter
+			// with this type is unexpected and is omitted.
+			if expectedParam.name == tactics.SPEED_TEST_SAMPLES_PARAMETER_NAME {
+				logSamples := make([]interface{}, len(v))
+				for i, sample := range v {
+					logSamples[i] = makeSpeedTestSampleLogField(sample)
+				}
+				logFields[name] = logSamples
+			}
+
 		case []interface{}:
 			if expectedParam.name == tactics.SPEED_TEST_SAMPLES_PARAMETER_NAME {
 				logFields[name] = makeSpeedTestSamplesLogField(v)
-			} else {
-				logFields[name] = v
+			} else if expectedParam.flags&requestParamArray != 0 {
+				// Apply per-string and total byte limits to the logged copy.
+				remainingBytes := MAX_API_PARAM_STRING_ARRAY_LENGTH
+				values := make([]interface{}, 0, len(v))
+				for _, value := range v {
+					strValue, ok := value.(string)
+					if !ok {
+						continue
+					}
+					strValue = common.TruncateUTF8String(
+						strValue, min(MAX_API_PARAM_STRING_LENGTH, remainingBytes))
+					values = append(values, strValue)
+					remainingBytes -= len(strValue)
+					if remainingBytes == 0 {
+						break
+					}
+				}
+				logFields[name] = values
 			}
 
+			// Any other parameter with an array value is unexpected, as
+			// validateRequestParams accepts arrays only for
+			// requestParamArray and requestParamJSON parameters, and is
+			// omitted.
+
 		default:
-			logFields[name] = v
+			// requestParamJSON values are not validated and, when packed,
+			// may contain values that encoding/json cannot marshal, such as
+			// non-finite floats or CBOR map[interface{}]interface{} maps. A
+			// single unmarshalable field causes the entire JSON log record
+			// to be dropped, so only scalar values are logged here.
+			if logValue, ok := sanitizeLogScalar(v); ok {
+				logFields[name] = logValue
+			}
+		}
+
+		strValue, ok := logFields[name].(string)
+		if ok {
+			logFields[name] = common.TruncateUTF8String(strValue, MAX_API_PARAM_STRING_LENGTH)
 		}
 	}
 
 	return logFields
 }
 
+// sanitizeLogScalar returns a loggable copy of an unvalidated request
+// parameter value. Only scalar types are accepted: non-finite floats, which
+// encoding/json cannot marshal, and maps, slices, and any other type are
+// rejected. Strings are truncated.
+func sanitizeLogScalar(v interface{}) (interface{}, bool) {
+	switch value := v.(type) {
+	case string:
+		return common.TruncateUTF8String(value, MAX_API_PARAM_STRING_LENGTH), true
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, false
+		}
+		return value, true
+	case float32:
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+			return nil, false
+		}
+		return value, true
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, bool:
+		return value, true
+	}
+	return nil, false
+}
+
 // makeSpeedTestSamplesLogField renames the tactics.SpeedTestSample json tag
 // fields to more verbose names for metrics.
 func makeSpeedTestSamplesLogField(samples []interface{}) []interface{} {
+	logSamples := make([]interface{}, len(samples))
+	for i, sample := range samples {
+		m, _ := sample.(map[string]interface{})
+		logSamples[i] = makeSpeedTestSampleLogField(m)
+	}
+	return logSamples
+}
+
+// makeSpeedTestSampleLogField returns the log field for a single speed test
+// sample. Samples are not validated before logging, so only scalar field
+// values are retained; see sanitizeLogScalar.
+func makeSpeedTestSampleLogField(sample map[string]interface{}) map[string]interface{} {
 	// TODO: use reflection and add additional tags, e.g.,
 	// `json:"s" log:"timestamp"` to remove hard-coded
 	// tag value dependency?
-	logSamples := make([]interface{}, len(samples))
-	for i, sample := range samples {
-		logSample := make(map[string]interface{})
-		if m, ok := sample.(map[string]interface{}); ok {
-			for k, v := range m {
-				logK := k
-				switch k {
-				case "s":
-					logK = "timestamp"
-				case "r":
-					logK = "server_region"
-				case "p":
-					logK = "relay_protocol"
-				case "t":
-					logK = "round_trip_time_ms"
-				case "u":
-					logK = "bytes_up"
-				case "d":
-					logK = "bytes_down"
-				}
-				logSample[logK] = v
-			}
+	logSample := make(map[string]interface{}, len(sample))
+	for k, v := range sample {
+		logV, ok := sanitizeLogScalar(v)
+		if !ok {
+			continue
 		}
-		logSamples[i] = logSample
+		logK := k
+		switch k {
+		case "s":
+			logK = "timestamp"
+		case "r":
+			logK = "server_region"
+		case "p":
+			logK = "relay_protocol"
+		case "t":
+			logK = "round_trip_time_ms"
+		case "u":
+			logK = "bytes_up"
+		case "d":
+			logK = "bytes_down"
+		}
+		logSample[logK] = logV
 	}
-	return logSamples
+	return logSample
 }
 
 func getOptionalStringRequestParam(params common.APIParameters, name string) (string, bool) {
@@ -2191,8 +2388,8 @@ func isIntString(value string) bool {
 }
 
 func isFloatString(value string) bool {
-	_, err := strconv.ParseFloat(value, 64)
-	return err == nil
+	floatValue, err := strconv.ParseFloat(value, 64)
+	return err == nil && !math.IsNaN(floatValue) && !math.IsInf(floatValue, 0)
 }
 
 func isClientPlatform(value string) bool {
@@ -2293,6 +2490,12 @@ func isServerEntrySource(value string) bool {
 const iso8601Date = "2006-01-02T15:04:05.999999999Z0700"
 
 func isISO8601Date(value string) bool {
+	// Bound the length so that a value with an excessive number of
+	// fractional second digits is not accepted and then truncated, when
+	// logged, into a value that no longer parses.
+	if len(value) > MAX_API_PARAM_STRING_LENGTH {
+		return false
+	}
 	_, err := time.Parse(iso8601Date, value)
 	return err == nil
 }

@@ -73,6 +73,12 @@ type InproxyBroker struct {
 	AllowedGeoipMismatches        *int64                 `protobuf:"varint,146,opt,name=allowed_geoip_mismatches,json=allowedGeoipMismatches,proto3,oneof" json:"allowed_geoip_mismatches,omitempty"`
 	IceRegion                     *string                `protobuf:"bytes,147,opt,name=ice_region,json=iceRegion,proto3,oneof" json:"ice_region,omitempty"`
 	IceAsn                        *string                `protobuf:"bytes,148,opt,name=ice_asn,json=iceAsn,proto3,oneof" json:"ice_asn,omitempty"`
+	NoAwaitingClient              *bool                  `protobuf:"varint,149,opt,name=no_awaiting_client,json=noAwaitingClient,proto3,oneof" json:"no_awaiting_client,omitempty"`
+	MatchHasQuality               *bool                  `protobuf:"varint,150,opt,name=match_has_quality,json=matchHasQuality,proto3,oneof" json:"match_has_quality,omitempty"`
+	InproxyBrokerIsReplay         *bool                  `protobuf:"varint,151,opt,name=inproxy_broker_is_replay,json=inproxyBrokerIsReplay,proto3,oneof" json:"inproxy_broker_is_replay,omitempty"`
+	InproxyBrokerCandidateNumber  *int64                 `protobuf:"varint,152,opt,name=inproxy_broker_candidate_number,json=inproxyBrokerCandidateNumber,proto3,oneof" json:"inproxy_broker_candidate_number,omitempty"`
+	ServerSessionReused           *bool                  `protobuf:"varint,153,opt,name=server_session_reused,json=serverSessionReused,proto3,oneof" json:"server_session_reused,omitempty"`
+	ServerSessionReset            *bool                  `protobuf:"varint,154,opt,name=server_session_reset,json=serverSessionReset,proto3,oneof" json:"server_session_reset,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache
 }
@@ -457,11 +463,53 @@ func (x *InproxyBroker) GetIceAsn() string {
 	return ""
 }
 
+func (x *InproxyBroker) GetNoAwaitingClient() bool {
+	if x != nil && x.NoAwaitingClient != nil {
+		return *x.NoAwaitingClient
+	}
+	return false
+}
+
+func (x *InproxyBroker) GetMatchHasQuality() bool {
+	if x != nil && x.MatchHasQuality != nil {
+		return *x.MatchHasQuality
+	}
+	return false
+}
+
+func (x *InproxyBroker) GetInproxyBrokerIsReplay() bool {
+	if x != nil && x.InproxyBrokerIsReplay != nil {
+		return *x.InproxyBrokerIsReplay
+	}
+	return false
+}
+
+func (x *InproxyBroker) GetInproxyBrokerCandidateNumber() int64 {
+	if x != nil && x.InproxyBrokerCandidateNumber != nil {
+		return *x.InproxyBrokerCandidateNumber
+	}
+	return 0
+}
+
+func (x *InproxyBroker) GetServerSessionReused() bool {
+	if x != nil && x.ServerSessionReused != nil {
+		return *x.ServerSessionReused
+	}
+	return false
+}
+
+func (x *InproxyBroker) GetServerSessionReset() bool {
+	if x != nil && x.ServerSessionReset != nil {
+		return *x.ServerSessionReset
+	}
+	return false
+}
+
 var File_ca_psiphon_psiphond_inproxy_broker_proto protoreflect.FileDescriptor
 
 const file_ca_psiphon_psiphond_inproxy_broker_proto_rawDesc = "" +
 	"\n" +
-	"(ca.psiphon.psiphond/inproxy_broker.proto\x12\x13ca.psiphon.psiphond\x1a%ca.psiphon.psiphond/base_params.proto\"\xd2\x1b\n" +
+	"(ca.psiphon.psiphond/inproxy_broker.proto\x12\x13ca.psiphon.psiphond\x1a%ca.psiphon.psiphond/base_params.proto\"\xd7\x1f\n" +
 	"\rInproxyBroker\x12E\n" +
 	"\vbase_params\x18\x01 \x01(\v2\x1f.ca.psiphon.psiphond.BaseParamsH\x00R\n" +
 	"baseParams\x88\x01\x01\x12=\n" +
@@ -517,7 +565,13 @@ const file_ca_psiphon_psiphond_inproxy_broker_proto_rawDesc = "" +
 	"\x18allowed_geoip_mismatches\x18\x92\x01 \x01(\x03H+R\x16allowedGeoipMismatches\x88\x01\x01\x12#\n" +
 	"\n" +
 	"ice_region\x18\x93\x01 \x01(\tH,R\ticeRegion\x88\x01\x01\x12\x1d\n" +
-	"\aice_asn\x18\x94\x01 \x01(\tH-R\x06iceAsn\x88\x01\x01B\x0e\n" +
+	"\aice_asn\x18\x94\x01 \x01(\tH-R\x06iceAsn\x88\x01\x01\x122\n" +
+	"\x12no_awaiting_client\x18\x95\x01 \x01(\bH.R\x10noAwaitingClient\x88\x01\x01\x120\n" +
+	"\x11match_has_quality\x18\x96\x01 \x01(\bH/R\x0fmatchHasQuality\x88\x01\x01\x12=\n" +
+	"\x18inproxy_broker_is_replay\x18\x97\x01 \x01(\bH0R\x15inproxyBrokerIsReplay\x88\x01\x01\x12K\n" +
+	"\x1finproxy_broker_candidate_number\x18\x98\x01 \x01(\x03H1R\x1cinproxyBrokerCandidateNumber\x88\x01\x01\x128\n" +
+	"\x15server_session_reused\x18\x99\x01 \x01(\bH2R\x13serverSessionReused\x88\x01\x01\x126\n" +
+	"\x14server_session_reset\x18\x9a\x01 \x01(\bH3R\x12serverSessionReset\x88\x01\x01B\x0e\n" +
 	"\f_base_paramsB\x1b\n" +
 	"\x19_announcement_match_indexB\x1a\n" +
 	"\x18_announcement_queue_sizeB\x0f\n" +
@@ -567,7 +621,13 @@ const file_ca_psiphon_psiphond_inproxy_broker_proto_rawDesc = "" +
 	"\x19_allowed_geoip_mismatchesB\r\n" +
 	"\v_ice_regionB\n" +
 	"\n" +
-	"\b_ice_asnBHZFgithub.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/psiphondb\x06proto3"
+	"\b_ice_asnB\x15\n" +
+	"\x13_no_awaiting_clientB\x14\n" +
+	"\x12_match_has_qualityB\x1b\n" +
+	"\x19_inproxy_broker_is_replayB\"\n" +
+	" _inproxy_broker_candidate_numberB\x18\n" +
+	"\x16_server_session_reusedB\x17\n" +
+	"\x15_server_session_resetBHZFgithub.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/psiphondb\x06proto3"
 
 var (
 	file_ca_psiphon_psiphond_inproxy_broker_proto_rawDescOnce sync.Once

@@ -95,10 +95,12 @@ typedef NS_ENUM(NSInteger, PsiphonConnectionState)
    - `RemoteServerListSignaturePublicKey`: This is the same field as above. It is required if either `RemoteServerListURLs` or `ObfuscatedServerListRootURLs` is supplied.
 
  Optional fields (if you don't need them, don't set them):
- - `DataStoreDirectory`: If not set, the library will use a sane location. Override if the client wants to restrict where operational data is kept. If overridden, the directory must already exist and be writable.
- - `RemoteServerListDownloadFilename`: If not set, the library will use a sane location. Override if the client wants to restrict where operational data is kept.
- - `ObfuscatedServerListDownloadDirectory`: If not set, the library will use a sane location. Override if the client wants to restrict where operational data is kept. If overridden, the directory must already exist and be writable.
+ - `DataRootDirectory`: If not set, the library will use a sane location; see `defaultDataRootDirectoryWithError:`. Override if the client wants to restrict where operational data is kept. If overridden, the directory must already exist and be writable. All persistent files, including the datastore and downloaded server lists, are stored under this directory.
+ - The legacy fields `DataStoreDirectory`, `RemoteServerListDownloadFilename`, and `ObfuscatedServerListDownloadDirectory` are deprecated and ignored. Files in those legacy locations are no longer migrated to `DataRootDirectory`.
  - `UpstreamProxyUrl`
+ - `UseUnixDomainSockets`
+ - `LocalSocksProxyUnixPath`
+ - `LocalHttpProxyUnixPath`
  - `EmitDiagnosticNotices`
  - `EgressRegion`
  - `EstablishTunnelTimeoutSeconds`
@@ -317,11 +319,11 @@ WWAN or vice versa or VPN state changed
 - (void)onApplicationParameters:(NSDictionary * _Nonnull)parameters;
 
 /*!
-Called when tunnel-core reports that a selected in-proxy mode -- including
-running a proxy; or running a client in personal pairing mode -- cannot
-function without an app upgrade. The receiver should alert the user to
-upgrade the app and/or disable the unsupported mode(s). This callback is
-followed by a tunnel-core shutdown.
+Called when tunnel-core reports that a selected mode -- including running an
+in-proxy proxy or a Light proxy; or running a client in in-proxy personal
+pairing mode -- cannot function without an app upgrade. The receiver should
+alert the user to upgrade the app and/or disable the unsupported mode(s).
+This callback is followed by a tunnel-core shutdown.
  */
 - (void)onInproxyMustUpgrade;
 
@@ -424,6 +426,8 @@ Returns the path where the rotated notices file will be created.
 /*!
  Reconnect a previously started PsiphonTunnel with the specified config changes.
  reconnectWithConfig has no effect if there is no running PsiphonTunnel.
+ @param newSponsorID A nil or empty sponsor ID leaves the sponsor ID unchanged.
+ @param newAuthorizations Replaces the authorizations; nil or an empty array clears them.
 
  @warning Direct calls from a TunneledAppDelegate callback is unsupported as this can deadlock.
  */
@@ -604,9 +608,6 @@ Returns the path where the rotated notices file will be created.
  @warning An ongoing feedback upload started with `startSendFeedback:` should be stopped with `stopSendFeedback` before the
  process exits. This ensures that any underlying resources are cleaned up; failing to do so may result in data store corruption or other
  undefined behavior.
- @warning `PsiphonTunnel.start:` and `startSendFeedback:`  both make an attempt to migrate persistent files from legacy locations in a
- one-time operation. If these functions are called in parallel, then there is a chance that the migration attempts could execute at the same
- time and result in non-fatal errors in one, or both, of the migration operations.
  */
 - (void)startSendFeedback:(NSString * _Nonnull)feedbackJson
        feedbackConfigJson:(id _Nonnull)feedbackConfigJson
