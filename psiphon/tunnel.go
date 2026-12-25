@@ -311,7 +311,12 @@ func (tunnel *Tunnel) Activate(
 			notice := true
 			for {
 				select {
-				case serverRequest := <-tunnel.sshServerRequests:
+				case serverRequest, ok := <-tunnel.sshServerRequests:
+					if !ok {
+						// The ssh connection has ended; the handshake
+						// reports that.
+						return
+					}
 					if serverRequest != nil {
 						if serverRequest.Type == protocol.PSIPHON_API_INPROXY_RELAY_REQUEST_NAME {
 
@@ -2513,8 +2518,14 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
 
 		case err = <-sshKeepAliveError:
 
-		case serverRequest := <-tunnel.sshServerRequests:
-			if serverRequest != nil {
+		case serverRequest, ok := <-tunnel.sshServerRequests:
+			if !ok {
+				// The ssh.mux closes the channel when the connection ends.
+				// A closed channel is always ready: this loop took most of a
+				// CPU core until the next keep alive failed, and the dead
+				// tunnel was not replaced until then.
+				err = errors.TraceNew("ssh connection closed")
+			} else if serverRequest != nil {
 				HandleServerRequest(controller, tunnel, serverRequest)
 			}
 
